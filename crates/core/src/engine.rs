@@ -1708,7 +1708,10 @@ impl Engine {
                 // The other branch parts below what we can still see: at the
                 // bottom of the window, with the other branch preferred, only
                 // a heal helps (deeper than this node can roll back).
+                // Walks whole branches: once, not every second after the
+                // node has asked for its heal.
                 if !fork_point_below
+                    && self.unrecoverable_since.is_none()
                     && h <= window_floor.saturating_add(CHECKPOINT_STRIDE)
                     && !catching_up
                     && seen.elapsed() >= grace.saturating_mul(10)
