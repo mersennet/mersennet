@@ -1992,6 +1992,15 @@ impl Engine {
         }
     }
 
+    /// Whether a block applied at `height` gets a checkpoint first: every
+    /// height near the network head, every `CHECKPOINT_STRIDE`th within the
+    /// rollback window of it.
+    fn checkpoint_due(&self, height: u64) -> bool {
+        let behind = self.highest_observed_height.saturating_sub(height);
+        behind <= REORG_DEPTH as u64
+            || (behind <= ROLLBACK_WINDOW && height.is_multiple_of(CHECKPOINT_STRIDE))
+    }
+
     /// Whether the state before `height` can be restored here: a checkpoint
     /// taken before `height`, or an older one plus our own blocks from it up
     /// to `height - 1` to re-apply.
@@ -2050,6 +2059,12 @@ impl Engine {
         self.restore_checkpoint(cp);
         self.chain.retain(|b| b.number < base);
         self.block_number = base;
+        // The replay re-takes the checkpoints it would take anyway; the base
+        // stays too, or a second rollback below the replayed heights (a node
+        // behind the head takes only the sparse ones) would find none.
+        if base < height && !self.checkpoint_due(base) {
+            self.checkpoint_before(base);
+        }
         for b in replay {
             let n = b.number;
             if let Err(err) = self.apply_imported_block(b) {
@@ -2063,6 +2078,39 @@ impl Engine {
             }
         }
         self.block_number == height
+    }
+
+    /// The ancestry of a finalized block's parent (`height`, `hash`; not our
+    /// block there) through the competing blocks we hold, walked down by
+    /// parent hash until it joins our chain. Returns the lowest height whose
+    /// finalized block is not ours (where to roll back to), that block's
+    /// hash, and the competing blocks found (finality covers them too).
+    fn finalized_ancestry(&self, height: u64, hash: B256) -> (u64, B256, Vec<Block>) {
+        let (mut h, mut want) = (height, hash);
+        let mut found = Vec::new();
+        while h > 0 {
+            let Some(b) = self
+                .alt_blocks
+                .get(&h)
+                .and_then(|alts| alts.iter().find(|b| b.hash == want))
+                .filter(|b| self.header_commits_to_hash(b))
+                .cloned()
+            else {
+                break;
+            };
+            let parent = b.parent_hash;
+            found.push(b);
+            let below = h - 1;
+            if self.block_by_number(below).map(|x| x.hash) == Some(parent)
+                || self.finalized_hash(below).is_some_and(|f| f != parent)
+            {
+                // Joins our chain here (or conflicts with finality: stop).
+                break;
+            }
+            h = below;
+            want = parent;
+        }
+        (h, want, found)
     }
 
     /// Finality chose `finalized_hash` at `height` but we applied a different
@@ -4227,15 +4275,32 @@ impl Engine {
                     );
                     break;
                 }
+                // Finality covers every ancestor: follow the parents down
+                // through the competing blocks we hold to where they join our
+                // chain, and roll back there at once (one height per round
+                // took minutes after a split, and could run out of
+                // checkpoints on the way).
+                let (target, target_hash, ancestors) =
+                    self.finalized_ancestry(parent_height, parent_hash);
                 tracing::warn!(
                     height,
                     block_hash = %next.hash,
                     %parent_hash,
-                    "a finalized block does not extend our head; rolling back to its parent"
+                    rollback_to = target,
+                    "a finalized block does not extend our head; rolling back to where its branch joins ours"
                 );
-                self.finalized_heights.insert(parent_height, parent_hash);
+                self.finalized_heights.insert(target, target_hash);
+                for b in ancestors {
+                    self.finalized_heights.insert(b.number, b.hash);
+                    if b.number > target {
+                        if let Some(alts) = self.alt_blocks.get_mut(&b.number) {
+                            alts.retain(|a| a.hash != b.hash);
+                        }
+                        self.import_buffer.insert(b.number, b);
+                    }
+                }
                 self.import_buffer.insert(height, next);
-                if !self.reorg_to_finalized(parent_height, parent_hash) {
+                if !self.reorg_to_finalized(target, target_hash) {
                     self.mark_unrecoverable();
                     break;
                 }
@@ -4372,11 +4437,7 @@ impl Engine {
         // of a split keeps building on its own branch). The history
         // checkpoint's block is the exception: it is undone if the state it
         // leads to is not the one it commits to (below).
-        let behind = self.highest_observed_height.saturating_sub(block.number);
-        if behind <= REORG_DEPTH as u64
-            || (behind <= ROLLBACK_WINDOW && block.number.is_multiple_of(CHECKPOINT_STRIDE))
-            || history_checkpoint.is_some()
-        {
+        if self.checkpoint_due(block.number) || history_checkpoint.is_some() {
             self.checkpoint_before(block.number);
         }
 
@@ -7417,6 +7478,103 @@ mod reorg_tests {
             short.block_by_number(next.number).map(|x| x.hash),
             Some(next.hash)
         );
+    }
+
+    /// Finality on the other branch reaches a node of the losing side, which
+    /// is behind the network head and holds the winner's blocks as
+    /// competitors: it rolls back once, to where the finalized branch joins
+    /// its own (finality covers every ancestor), and ends on the winner's
+    /// head and state without asking for a heal.
+    #[test]
+    fn finality_on_the_other_branch_rolls_back_to_the_fork_point_at_once() {
+        // A sparse checkpoint below the fork, and a young chain where only
+        // the oldest one is (the 6-node split test forked at block 21).
+        finality_on_the_other_branch_crosses(40);
+        finality_on_the_other_branch_crosses(12);
+    }
+
+    fn finality_on_the_other_branch_crosses(shared_blocks: usize) {
+        let vals = validators();
+        let (side_a, side_b) = (vec![vals[0], vals[1]], vec![vals[2], vals[3]]);
+        let mut a = with_validators(engine());
+        let mut b = with_validators(engine());
+        for _ in 0..shared_blocks {
+            let blk = produce_as_leader(&mut a, 0);
+            b.import_block(blk);
+        }
+        let fork_height = a.block_number;
+        let _: Vec<Block> = (0..30).map(|_| produce_on_side(&mut a, &side_a)).collect();
+        let b_branch: Vec<Block> = (0..60).map(|_| produce_on_side(&mut b, &side_b)).collect();
+        // The winner's blocks arrive (competitors below our head, the rest
+        // buffered); nothing switches by fork choice here.
+        for blk in &b_branch {
+            a.import_block(blk.clone());
+        }
+        assert!(a.block_by_number(fork_height).is_some());
+        assert_ne!(
+            a.block_by_number(fork_height).map(|x| x.hash),
+            Some(b_branch[0].hash)
+        );
+        // The network finalizes the winner's block at our next height (the
+        // certificate path records it); its delivery takes us across.
+        let next = b_branch[30].clone();
+        assert_eq!(next.number, a.block_number);
+        a.finalized_heights.insert(next.number, next.hash);
+        a.import_block(next);
+        assert_eq!(a.latest_height(), b.latest_height());
+        assert_eq!(
+            a.block_by_number(a.latest_height()).unwrap().hash,
+            b_branch[59].hash
+        );
+        assert_eq!(
+            a.evm.state.compute_state_root(),
+            b.evm.state.compute_state_root()
+        );
+        for blk in &b_branch[..30] {
+            assert_eq!(
+                a.finalized_hash(blk.number),
+                Some(blk.hash),
+                "ancestors finalized"
+            );
+        }
+        assert!(!a.needs_heal(0));
+    }
+
+    /// Two rollbacks in a row from the same sparse checkpoint, on a node
+    /// behind the network head (which takes only the sparse checkpoints when
+    /// it re-applies blocks): the second still finds the base.
+    #[test]
+    fn a_second_rollback_still_finds_the_sparse_checkpoint() {
+        let mut a = with_validators(engine());
+        let mut reference = with_validators(engine());
+        let mut roots = Vec::new();
+        for _ in 0..70 {
+            let blk = produce_as_leader(&mut a, 0);
+            reference.import_block(blk);
+            roots.push((
+                reference.block_number,
+                reference.evm.state.compute_state_root(),
+            ));
+        }
+        let root_before = |h: u64| {
+            roots
+                .iter()
+                .find(|(n, _)| *n == h)
+                .map(|(_, r)| *r)
+                .unwrap()
+        };
+        a.highest_observed_height = a.latest_height() + 100;
+        // Below the first stride height: only the oldest checkpoint (1) is
+        // below, and the replay from it re-takes none.
+        assert!(a.rollback_to(31));
+        assert_eq!(a.block_number, 31);
+        assert_eq!(a.evm.state.compute_state_root(), root_before(31));
+        assert!(
+            a.rollback_to(20),
+            "the base checkpoint survived the first rollback"
+        );
+        assert_eq!(a.block_number, 20);
+        assert_eq!(a.evm.state.compute_state_root(), root_before(20));
     }
 
     /// Equal proposer stake and equal length: the lower hash at the fork point
