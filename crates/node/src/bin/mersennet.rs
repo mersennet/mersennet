@@ -415,6 +415,11 @@ fn main() -> anyhow::Result<()> {
     );
     engine.set_frame_caller_height(app_config.mersennet_orders.frame_caller_height);
     engine.set_revert_reasons_height(app_config.mersennet_orders.revert_reasons_height);
+    engine.set_precompile_rollback_height(
+        app_config
+            .mersennet_orders
+            .precompile_rollback_height_for(app_config.engine.chain_id),
+    );
     engine.set_settlement_params(
         app_config.mersennet_orders.settlement_height,
         app_config.mersennet_orders.settlement_initial_margin_bps,

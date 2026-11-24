@@ -311,6 +311,7 @@ pub fn route(call: &str, params: Value, engine: &mut Engine) -> RpcResult<Value>
             let height = engine.latest_height();
             let frame_caller = mersennet::precompiles::frame_caller_height();
             let revert_reasons = mersennet::precompiles::revert_reasons_height();
+            let precompile_rollback = mersennet::precompiles::precompile_rollback_height();
             let markets: Vec<Value> = st
                 .markets
                 .values()
@@ -328,6 +329,7 @@ pub fn route(call: &str, params: Value, engine: &mut Engine) -> RpcResult<Value>
                     "priceScaleHeight": engine.price_scale_height(),
                     "settlementHeight": st.settlement_height,
                     "revertReasonsHeight": revert_reasons,
+                    "precompileRollbackHeight": precompile_rollback,
                     "feeFloorHeight": engine.fee_floor_height,
                     // null while unset, so readers that schedule switches skip it.
                     "markPriceHeight": engine.mark_price_height(),

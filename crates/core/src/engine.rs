@@ -2528,6 +2528,12 @@ impl Engine {
         precompiles::set_revert_reasons_height(height);
     }
 
+    /// Consensus switch: from this height a reverted call frame also undoes
+    /// the precompiles' changes inside it (0 = off).
+    pub fn set_precompile_rollback_height(&mut self, height: u64) {
+        precompiles::set_precompile_rollback_height(height);
+    }
+
     pub fn set_frame_caller_height(&mut self, height: u64) {
         precompiles::set_frame_caller_height(height);
     }
@@ -9722,6 +9728,48 @@ mod frame_caller_tests {
         }
         e
     }
+    /// The tests here set the process-wide precompile switches (frame
+    /// caller, rollback): one at a time.
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Submit an unsigned transaction and produce the block as its elected
+    /// leader, signed as the node binary signs it (so it imports elsewhere).
+    fn tx_signed_block(
+        e: &mut Engine,
+        from: Address,
+        to: Option<Address>,
+        nonce: u64,
+        data: Vec<u8>,
+    ) -> Block {
+        e.submit_tx_unsigned(Transaction {
+            from,
+            to,
+            value: U256::ZERO,
+            data: Bytes::from(data),
+            gas_limit: 400_000,
+            gas_price: U256::from(2_000_000_000u64),
+            nonce,
+            chain_id: Some(e.chain_id),
+            ..Default::default()
+        })
+        .expect("tx accepted");
+        let leader = e.leader_for_height(e.block_number, 0).expect("leader");
+        let k = (1..=4u8)
+            .map(key)
+            .find(|k| crate::crypto::address_from_signing_key(k) == leader)
+            .expect("leader key");
+        e.set_local_validator(leader);
+        let mut b = e.execute_block().expect("produce");
+        b.proposer = leader;
+        b.coinbase = leader;
+        b.consensus.proposer = leader;
+        b.proposer_sig = Some(crate::crypto::sign_block_proposal(b.number, b.hash, &k));
+        b
+    }
+
     fn produce(e: &mut Engine) {
         let leader = e.leader_for_height(e.block_number, 0).expect("leader");
         e.set_local_validator(leader);
@@ -9778,6 +9826,7 @@ mod frame_caller_tests {
     /// transaction origin (legacy); from the switch it acts as itself.
     #[test]
     fn contracts_act_as_themselves_from_the_frame_caller_switch() {
+        let _serial = serial();
         let mut e = engine();
         let user = addr(9);
         e.fund_account(user, U256::from(10u64) * U256::from(MRSN), 0);
@@ -9872,6 +9921,238 @@ mod frame_caller_tests {
             .unwrap_or(U256::ZERO);
         assert_eq!(user_col_direct, U256::from(507u64));
         assert_eq!(e.mersennet_orders_open_orders(proxy).len(), 0);
+    }
+
+    /// Runtime that forwards its calldata to `target` with CALL and then,
+    /// whatever the call did, RETURNs (`fail = false`) or REVERTs with the
+    /// returned data.
+    fn calling_runtime(target: Address, fail: bool) -> Vec<u8> {
+        let mut code = hex::decode("366000600037600060003660006000").unwrap();
+        code.push(0x73); // PUSH20 target
+        code.extend_from_slice(target.as_slice());
+        code.extend_from_slice(&hex::decode("5af1503d600060003e3d6000").unwrap());
+        code.push(if fail { 0xfd } else { 0xf3 });
+        code
+    }
+
+    fn deploy_code(runtime: &[u8]) -> Vec<u8> {
+        let mut init = vec![
+            0x60,
+            runtime.len() as u8,
+            0x80,
+            0x60,
+            0x0b,
+            0x60,
+            0x00,
+            0x39,
+            0x60,
+            0x00,
+            0xf3,
+        ];
+        init.extend_from_slice(runtime);
+        init
+    }
+
+    /// From the switch, a call frame that reverts also undoes what the CLOB
+    /// and staking precompiles did inside it, and the events they recorded,
+    /// as the EVM undoes its own state; a frame that succeeds keeps them,
+    /// and a transaction calling a precompile directly works as before.
+    #[test]
+    fn a_reverted_call_undoes_the_precompile_changes_made_inside_it() {
+        let _serial = serial();
+        let mut e = engine();
+        let user = addr(9);
+        let mrsn = |n: u64| U256::from(n) * U256::from(MRSN);
+        e.fund_account(user, mrsn(1_000), 0);
+        let orders = crate::precompile_abi::MERSENNET_ORDERS_PRECOMPILE;
+        let staking = crate::precompile_abi::STAKING_PRECOMPILE;
+        // Contracts at the user's nonces 0..=3, funded before they exist.
+        let reverting = user.create(0);
+        let keeping = user.create(1);
+        let outer = user.create(2);
+        let staking_reverting = user.create(3);
+        let staking_keeping = user.create(4);
+        for a in [
+            reverting,
+            keeping,
+            outer,
+            staking_reverting,
+            staking_keeping,
+        ] {
+            e.fund_account(a, mrsn(100), 0);
+        }
+        tx(
+            &mut e,
+            user,
+            None,
+            0,
+            deploy_code(&calling_runtime(orders, true)),
+        );
+        tx(
+            &mut e,
+            user,
+            None,
+            1,
+            deploy_code(&calling_runtime(orders, false)),
+        );
+        tx(
+            &mut e,
+            user,
+            None,
+            2,
+            deploy_code(&calling_runtime(reverting, false)),
+        );
+        tx(
+            &mut e,
+            user,
+            None,
+            3,
+            deploy_code(&calling_runtime(staking, true)),
+        );
+        tx(
+            &mut e,
+            user,
+            None,
+            4,
+            deploy_code(&calling_runtime(staking, false)),
+        );
+        for a in [
+            reverting,
+            keeping,
+            outer,
+            staking_reverting,
+            staking_keeping,
+        ] {
+            assert!(!e.get_code(a).unwrap().is_empty(), "deployed");
+        }
+        let v5 = addr(5);
+        e.set_validator_set_params(crate::staking::ValidatorSetParams {
+            activation_height: 1,
+            ..Default::default()
+        });
+        e.orders
+            .state
+            .staking
+            .register_validator(Address::repeat_byte(0x55), v5, mrsn(1_000), 0, 1)
+            .unwrap();
+        let col = |e: &Engine, a: Address| {
+            e.orders
+                .state
+                .accounts
+                .get(&a)
+                .map(|x| x.collateral)
+                .unwrap_or(U256::ZERO)
+        };
+        let deposited_in_last_block = |e: &Engine| {
+            let b = e.block_number - 1;
+            e.domain_events_in_range(b, b, None, Some("collateral_deposited"))
+                .len()
+        };
+        let deposit = crate::precompile_abi::encode_deposit_collateral(U256::from(500u64));
+        let mut delegate = crate::precompile_abi::delegate_selector().to_vec();
+        delegate.extend_from_slice(&crate::precompile_abi::encode_u256(U256::from_be_slice(
+            v5.as_slice(),
+        )));
+        delegate.extend_from_slice(&crate::precompile_abi::encode_u256(mrsn(10)));
+
+        e.set_frame_caller_height(1);
+        // Before the switch the precompile's change outlives the revert.
+        tx(&mut e, user, Some(reverting), 5, deposit.clone());
+        assert_eq!(col(&e, reverting), U256::from(500u64), "before the switch");
+
+        let from = e.block_number;
+        e.set_precompile_rollback_height(from);
+        let escrow0 = e.get_balance(orders).unwrap();
+        let reverting_bal0 = e.get_balance(reverting).unwrap();
+
+        // 1. The contract deposits, then reverts: nothing stays.
+        tx(&mut e, user, Some(reverting), 6, deposit.clone());
+        assert_eq!(
+            col(&e, reverting),
+            U256::from(500u64),
+            "only the earlier deposit"
+        );
+        assert_eq!(e.get_balance(reverting).unwrap(), reverting_bal0);
+        assert_eq!(e.get_balance(orders).unwrap(), escrow0);
+        assert_eq!(deposited_in_last_block(&e), 0, "no event either");
+
+        // 2. An inner call deposits and reverts inside a transaction that
+        //    succeeds: the inner frame's change is undone.
+        tx(&mut e, user, Some(outer), 7, deposit.clone());
+        assert_eq!(col(&e, reverting), U256::from(500u64), "inner frame undone");
+        assert_eq!(e.get_balance(orders).unwrap(), escrow0);
+
+        // 3. A contract that succeeds keeps its deposit, paid from its balance.
+        let keeping_bal0 = e.get_balance(keeping).unwrap();
+        tx(&mut e, user, Some(keeping), 8, deposit.clone());
+        assert_eq!(col(&e, keeping), U256::from(500u64));
+        assert_eq!(
+            e.get_balance(keeping).unwrap(),
+            keeping_bal0 - U256::from(500u64)
+        );
+        assert_eq!(e.get_balance(orders).unwrap(), escrow0 + U256::from(500u64));
+        assert_eq!(deposited_in_last_block(&e), 1);
+
+        // 4. The staking precompile too: a delegation in a reverted frame is undone.
+        let staking_escrow0 = e.get_balance(staking).unwrap();
+        tx(&mut e, user, Some(staking_reverting), 9, delegate.clone());
+        assert_eq!(e.orders.state.staking.delegated_total(v5), U256::ZERO);
+        assert_eq!(e.get_balance(staking).unwrap(), staking_escrow0);
+        assert_eq!(e.get_balance(staking_reverting).unwrap(), mrsn(100));
+        // ... and kept when the frame succeeds.
+        tx(&mut e, user, Some(staking_keeping), 10, delegate);
+        assert_eq!(e.orders.state.staking.delegated_total(v5), mrsn(10));
+        assert_eq!(e.get_balance(staking).unwrap(), staking_escrow0 + mrsn(10));
+
+        // 5. A direct transaction to the precompile works as before.
+        tx(&mut e, user, Some(orders), 11, deposit);
+        assert_eq!(col(&e, user), U256::from(500u64));
+        e.set_precompile_rollback_height(0);
+    }
+
+    /// Producer and importer agree on the state across reverted contract
+    /// calls into the precompiles from the switch.
+    #[test]
+    fn producer_and_importer_agree_on_reverted_precompile_calls() {
+        let _serial = serial();
+        let user = addr(9);
+        let mrsn = |n: u64| U256::from(n) * U256::from(MRSN);
+        let orders = crate::precompile_abi::MERSENNET_ORDERS_PRECOMPILE;
+        let reverting = user.create(0);
+        let outer = user.create(1);
+        let setup = || {
+            let mut e = engine();
+            e.fund_account(user, mrsn(1_000), 0);
+            for a in [reverting, outer] {
+                e.fund_account(a, mrsn(100), 0);
+            }
+            e
+        };
+        let mut p = setup();
+        let mut c = setup();
+        p.set_frame_caller_height(1);
+        p.set_precompile_rollback_height(3);
+        let deposit = crate::precompile_abi::encode_deposit_collateral(U256::from(500u64));
+        let calls: Vec<(Option<Address>, Vec<u8>)> = vec![
+            (None, deploy_code(&calling_runtime(orders, true))),
+            (None, deploy_code(&calling_runtime(reverting, false))),
+            (Some(reverting), deposit.clone()),
+            (Some(outer), deposit.clone()),
+            (Some(orders), deposit),
+        ];
+        for (nonce, (to, data)) in calls.into_iter().enumerate() {
+            let b = tx_signed_block(&mut p, user, to, nonce as u64, data);
+            c.import_block(b.clone());
+            assert_eq!(c.latest_height(), b.number, "imported #{}", b.number);
+            assert_eq!(
+                c.evm.state.compute_state_root(),
+                p.evm.state.compute_state_root(),
+                "state roots agree at #{}",
+                b.number
+            );
+            assert_eq!(c.orders.state.accounts.len(), p.orders.state.accounts.len());
+        }
+        p.set_precompile_rollback_height(0);
     }
 }
 
