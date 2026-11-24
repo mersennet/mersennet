@@ -297,6 +297,23 @@ pub fn tx_to_wire_with_raw(tx: &Transaction, raw: Option<&[u8]>) -> WireTx {
     }
 }
 
+/// The relay form of a transaction. One that carries its signed envelope
+/// goes out as the envelope alone: receivers rebuild it from the envelope
+/// (`handle_relayed_tx`, every build since July 2026), so the parsed copy of
+/// its calldata, signature and hash would only double the datagram. An order
+/// then fits one unfragmented datagram (see `SAFE_DATAGRAM_BYTES`).
+pub fn tx_to_relay_wire(tx: &Transaction, raw: Option<&[u8]>) -> WireTx {
+    let mut wire = tx_to_wire_with_raw(tx, raw);
+    if wire.raw.is_some() {
+        wire.data = "0x".to_string();
+        wire.sig_r = None;
+        wire.sig_s = None;
+        wire.sig_v = None;
+        wire.hash = None;
+    }
+    wire
+}
+
 pub fn wire_to_tx(wire: &WireTx) -> Option<Transaction> {
     let signature = match (&wire.sig_r, &wire.sig_s, &wire.sig_v) {
         (Some(r), Some(s), Some(v)) => Some((
@@ -1103,6 +1120,11 @@ impl NetworkNode {
     /// only got it through the 4 s TCP poll, leaders timed out and competing
     /// proposals followed. Blocks above the limit go peer-to-peer over TCP.
     const MAX_UDP_PACKET_BYTES: usize = 60_000;
+    /// The largest datagram that crosses any common path in one piece
+    /// (1,500-byte Ethernet less IP, UDP and tunnel headers; the value QUIC
+    /// uses). Some networks drop IP fragments, so a transaction above this
+    /// is also pushed over TCP.
+    pub const SAFE_DATAGRAM_BYTES: usize = 1_200;
 
     pub fn broadcast_block(&self, block: &Block) -> Result<()> {
         let wire = block_to_wire(block);
@@ -1154,14 +1176,20 @@ impl NetworkNode {
     /// Broadcast a tx, attaching its raw signed envelope when available so
     /// receivers can re-verify wallet (Ethereum-format) signatures.
     pub fn broadcast_tx_with_raw(&self, tx: &Transaction, raw: Option<&[u8]>) -> Result<()> {
-        let wire = tx_to_wire_with_raw(tx, raw);
+        let wire = tx_to_relay_wire(tx, raw);
         let data = serde_json::to_vec(&wire)?;
         let (packet, peers) = {
             let mut gossip = self.gossip.lock().map_err(|e| anyhow::anyhow!("{e}"))?;
             let packet = gossip.new_packet("tx", data, 3);
             let encoded = serde_json::to_vec(&packet)?.len();
-            if encoded <= Self::MAX_UDP_PACKET_BYTES {
+            if encoded <= Self::SAFE_DATAGRAM_BYTES {
                 return gossip.broadcast(&packet);
+            }
+            // Bigger than one unfragmented datagram: paths that drop IP
+            // fragments lose it, so the datagram is only a hint (as for
+            // blocks) and the TCP push delivers it.
+            if encoded <= Self::MAX_UDP_PACKET_BYTES {
+                let _ = gossip.broadcast(&packet);
             }
             metrics::increment_counter!("mersennet_tx_push_tcp_total");
             let peers: Vec<String> = gossip
