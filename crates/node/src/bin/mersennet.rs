@@ -99,21 +99,33 @@ fn compact_state_cli(args: Vec<String>) -> anyhow::Result<()> {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--keep-blocks" => {
-                let v = it.next().ok_or_else(|| anyhow::anyhow!("--keep-blocks needs a number"))?;
-                keep = Some(v.parse().map_err(|_| anyhow::anyhow!("--keep-blocks needs a number, got '{v}'"))?);
+                let v = it
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--keep-blocks needs a number"))?;
+                keep = Some(
+                    v.parse()
+                        .map_err(|_| anyhow::anyhow!("--keep-blocks needs a number, got '{v}'"))?,
+                );
             }
             other if dir.is_none() && !other.starts_with("--") => dir = Some(other.into()),
             other => anyhow::bail!("--compact-state: unexpected argument '{other}'\n\n{USAGE}"),
         }
     }
     let dir = dir.ok_or_else(|| anyhow::anyhow!("--compact-state needs the state directory"))?;
-    let dir = dir.canonicalize().map_err(|e| anyhow::anyhow!("{}: {e}", dir.display()))?;
+    let dir = dir
+        .canonicalize()
+        .map_err(|e| anyhow::anyhow!("{}: {e}", dir.display()))?;
     let mut dst = dir.clone().into_os_string();
     dst.push(".compact");
     let dst = std::path::PathBuf::from(dst);
     let started = std::time::Instant::now();
-    println!("compacting {} into {}{}", dir.display(), dst.display(),
-        keep.map(|k| format!(" (keeping the most recent {k} blocks)")).unwrap_or_default());
+    println!(
+        "compacting {} into {}{}",
+        dir.display(),
+        dst.display(),
+        keep.map(|k| format!(" (keeping the most recent {k} blocks)"))
+            .unwrap_or_default()
+    );
     let report = mersennet::compact::compact_state(&dir, &dst, keep, |line| println!("{line}"))
         .inspect_err(|_| {
             let _ = std::fs::remove_dir_all(&dst);
@@ -121,9 +133,19 @@ fn compact_state_cli(args: Vec<String>) -> anyhow::Result<()> {
     println!(
         "done in {}s: head {}, block floor {}, other files copied: {}",
         started.elapsed().as_secs(),
-        report.latest_height.map(|h| h.to_string()).unwrap_or_else(|| "-".into()),
-        report.block_floor.map(|h| h.to_string()).unwrap_or_else(|| "none".into()),
-        if report.other_files.is_empty() { "none".into() } else { report.other_files.join(", ") }
+        report
+            .latest_height
+            .map(|h| h.to_string())
+            .unwrap_or_else(|| "-".into()),
+        report
+            .block_floor
+            .map(|h| h.to_string())
+            .unwrap_or_else(|| "none".into()),
+        if report.other_files.is_empty() {
+            "none".into()
+        } else {
+            report.other_files.join(", ")
+        }
     );
     Ok(())
 }

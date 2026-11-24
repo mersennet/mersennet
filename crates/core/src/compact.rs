@@ -58,7 +58,11 @@ const REOPEN_BYTES: usize = 256 << 20;
 fn peak_rss() -> String {
     std::fs::read_to_string("/proc/self/status")
         .ok()
-        .and_then(|s| s.lines().find(|l| l.starts_with("VmHWM")).map(|l| l[6..].trim().to_string()))
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmHWM"))
+                .map(|l| l[6..].trim().to_string())
+        })
         .unwrap_or_else(|| "?".into())
 }
 
@@ -77,7 +81,10 @@ pub fn compact_state(
         bail!("{} already exists; remove it first", dst.display());
     }
     if !src.join("db").is_file() || !src.join("conf").is_file() {
-        bail!("{} is not a sled state directory (no db/conf)", src.display());
+        bail!(
+            "{} is not a sled state directory (no db/conf)",
+            src.display()
+        );
     }
     let cache = 64u64 << 20;
     // sled 0.34 keeps what it has read reachable whatever its cache budget
@@ -109,10 +116,17 @@ pub fn compact_state(
             let keep = keep.max(crate::engine::MIN_PRUNE_KEEP_BLOCKS);
             Some(h.saturating_sub(keep).max(old_floor.unwrap_or(0)))
         }
-        (Some(_), None) => bail!("no latest_height in {}: refusing to prune an empty or foreign store", src.display()),
+        (Some(_), None) => bail!(
+            "no latest_height in {}: refusing to prune an empty or foreign store",
+            src.display()
+        ),
         (None, _) => old_floor,
     };
-    let prune_below = if keep_blocks.is_some() { floor.unwrap_or(0) } else { 0 };
+    let prune_below = if keep_blocks.is_some() {
+        floor.unwrap_or(0)
+    } else {
+        0
+    };
 
     let reopen_bytes = std::env::var("MERSENNET_COMPACT_REOPEN_MB")
         .ok()
@@ -133,13 +147,20 @@ pub fn compact_state(
             .with_context(|| format!("opening {}", dst.display()))
     };
 
-    let mut report = CompactReport { latest_height: latest, block_floor: floor, ..Default::default() };
+    let mut report = CompactReport {
+        latest_height: latest,
+        block_floor: floor,
+        ..Default::default()
+    };
     let mut read_since_open = 0usize;
     for name in old.tree_names() {
         let label = String::from_utf8_lossy(&name).into_owned();
         let to = new.open_tree(&name)?;
         let mut hasher = crc32fast::Hasher::new();
-        let mut tr = TreeReport { name: label.clone(), ..Default::default() };
+        let mut tr = TreeReport {
+            name: label.clone(),
+            ..Default::default()
+        };
         let mut batch = sled::Batch::default();
         let (mut n, mut bytes) = (0usize, 0usize);
         // Read in chunks, each with a fresh iterator: a single iterator over a
@@ -154,16 +175,22 @@ pub fn compact_state(
             // the background after it starts (Engine::backfill_history_index_step:
             // seconds for 100,000 blocks), newest first, as after an upgrade.
             new.open_tree(&name)?;
-            progress("  history_index: left out; the node rebuilds it from its blocks after it starts");
-            report.trees.push(TreeReport { name: label, ..Default::default() });
+            progress(
+                "  history_index: left out; the node rebuilds it from its blocks after it starts",
+            );
+            report.trees.push(TreeReport {
+                name: label,
+                ..Default::default()
+            });
             continue;
         }
         // Keyed by height: read from the floor on instead of filtering.
-        let mut lower: Bound<Vec<u8>> = if (label == "blocks" || label == "pruning") && prune_below > 0 {
-            Bound::Included(prune_below.to_be_bytes().to_vec())
-        } else {
-            Bound::Unbounded
-        };
+        let mut lower: Bound<Vec<u8>> =
+            if (label == "blocks" || label == "pruning") && prune_below > 0 {
+                Bound::Included(prune_below.to_be_bytes().to_vec())
+            } else {
+                Bound::Unbounded
+            };
         let mut last_note = std::time::Instant::now();
         loop {
             let (mut chunk_entries, mut chunk_bytes) = (0usize, 0usize);
@@ -208,7 +235,11 @@ pub fn compact_state(
                 read_since_open = 0;
             }
             if last_note.elapsed().as_secs() >= 30 {
-                progress(&format!("  {label}: {} entries copied (memory peak {})", tr.copied, peak_rss()));
+                progress(&format!(
+                    "  {label}: {} entries copied (memory peak {})",
+                    tr.copied,
+                    peak_rss()
+                ));
                 last_note = std::time::Instant::now();
             }
             match last_key {
@@ -267,7 +298,10 @@ pub fn compact_state(
             // history_index_floor left out: compare the entry count here and
             // the bytes key by key below.
             if count != tr.copied {
-                bail!("height_meta: {count} entries in the copy, {} expected", tr.copied);
+                bail!(
+                    "height_meta: {count} entries in the copy, {} expected",
+                    tr.copied
+                );
             }
             for item in old.open_tree(&name)?.iter() {
                 let (k, v) = item?;
@@ -275,16 +309,26 @@ pub fn compact_state(
                     continue;
                 }
                 if to.get(&k)?.as_deref() != Some(&v[..]) {
-                    bail!("height_meta: entry {:?} differs in the copy", String::from_utf8_lossy(&k));
+                    bail!(
+                        "height_meta: entry {:?} differs in the copy",
+                        String::from_utf8_lossy(&k)
+                    );
                 }
             }
         } else if count != tr.copied || check.finalize() != want {
-            bail!("{label}: the copy does not match ({count} entries read back, {} written)", tr.copied);
+            bail!(
+                "{label}: the copy does not match ({count} entries read back, {} written)",
+                tr.copied
+            );
         }
         progress(&format!(
             "  {label}: {} entries{} (memory peak {})",
             tr.copied,
-            if tr.skipped > 0 { format!(", {} below the floor left out", tr.skipped) } else { String::new() },
+            if tr.skipped > 0 {
+                format!(", {} below the floor left out", tr.skipped)
+            } else {
+                String::new()
+            },
             peak_rss()
         ));
         report.trees.push(tr);
@@ -374,21 +418,26 @@ mod tests {
         let meta = db.open_tree("height_meta").unwrap();
         let acc = db.open_tree("accounts").unwrap();
         for h in 0..blocks {
-            b.insert(h.to_be_bytes(), vec![(h % 251) as u8; 200_000]).unwrap(); // blob-sized leaves
+            b.insert(h.to_be_bytes(), vec![(h % 251) as u8; 200_000])
+                .unwrap(); // blob-sized leaves
             let mut hash = [0u8; 32];
             hash[..8].copy_from_slice(&h.to_be_bytes());
-            idx.insert(history_block_key(hash.into()), &h.to_be_bytes()).unwrap();
+            idx.insert(history_block_key(hash.into()), &h.to_be_bytes())
+                .unwrap();
             hash[8] = 1;
-            idx.insert(history_tx_key(hash.into()), &history_tx_value(h, 0)).unwrap();
+            idx.insert(history_tx_key(hash.into()), &history_tx_value(h, 0))
+                .unwrap();
             roots.insert(h.to_be_bytes(), &[7u8; 32]).unwrap();
         }
         for i in 0..500u64 {
             acc.insert(i.to_be_bytes(), vec![i as u8; 100]).unwrap();
         }
         db.insert(b"default-key", b"v").unwrap();
-        meta.insert("latest_height", &(blocks - 1).to_be_bytes()).unwrap();
+        meta.insert("latest_height", &(blocks - 1).to_be_bytes())
+            .unwrap();
         meta.insert("consensus_set", b"set").unwrap();
-        meta.insert("history_index_floor", &0u64.to_be_bytes()).unwrap();
+        meta.insert("history_index_floor", &0u64.to_be_bytes())
+            .unwrap();
         db.flush().unwrap();
     }
 
@@ -402,7 +451,11 @@ mod tests {
         assert_eq!(r.block_floor, None);
         assert_eq!(r.other_files, vec!["mersennet_shielded.redb".to_string()]);
         let (a, b) = (sled::open(&src).unwrap(), sled::open(&dst).unwrap());
-        assert_eq!(b.open_tree("history_index").unwrap().len(), 0, "left for the node's backfill");
+        assert_eq!(
+            b.open_tree("history_index").unwrap().len(),
+            0,
+            "left for the node's backfill"
+        );
         let meta = b.open_tree("height_meta").unwrap();
         assert!(meta.get("history_index_floor").unwrap().is_none());
         assert_eq!(meta.len() + 1, a.open_tree("height_meta").unwrap().len());
@@ -418,7 +471,10 @@ mod tests {
             );
         }
         assert_eq!(b.get(b"default-key").unwrap().as_deref(), Some(&b"v"[..]));
-        assert_eq!(std::fs::read(dst.join("mersennet_shielded.redb")).unwrap(), b"redb");
+        assert_eq!(
+            std::fs::read(dst.join("mersennet_shielded.redb")).unwrap(),
+            b"redb"
+        );
     }
 
     #[test]
@@ -434,7 +490,10 @@ mod tests {
         // ...and with an existing floor the copy starts there.
         {
             let db = sled::open(&src).unwrap();
-            db.open_tree("height_meta").unwrap().insert("block_floor", &30u64.to_be_bytes()).unwrap();
+            db.open_tree("height_meta")
+                .unwrap()
+                .insert("block_floor", &30u64.to_be_bytes())
+                .unwrap();
             db.flush().unwrap();
         }
         let r = compact_state(&src, &dst, Some(10), |_| {}).unwrap();
@@ -448,9 +507,17 @@ mod tests {
         assert_eq!(db.open_tree("history_index").unwrap().len(), 0);
         assert_eq!(db.open_tree("pruning").unwrap().len() as u64, blocks - 30);
         let meta = db.open_tree("height_meta").unwrap();
-        assert_eq!(meta.get("block_floor").unwrap().and_then(|v| decode_be_u64(&v)), Some(30));
+        assert_eq!(
+            meta.get("block_floor")
+                .unwrap()
+                .and_then(|v| decode_be_u64(&v)),
+            Some(30)
+        );
         assert!(meta.get("history_index_floor").unwrap().is_none());
-        assert_eq!(meta.get("consensus_set").unwrap().as_deref(), Some(&b"set"[..]));
+        assert_eq!(
+            meta.get("consensus_set").unwrap().as_deref(),
+            Some(&b"set"[..])
+        );
         assert_eq!(db.open_tree("accounts").unwrap().len(), 500);
     }
 
@@ -463,7 +530,12 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(500));
             drop(held);
         });
-        let open = || sled::Config::new().path(&dir).open().map_err(anyhow::Error::from);
+        let open = || {
+            sled::Config::new()
+                .path(&dir)
+                .open()
+                .map_err(anyhow::Error::from)
+        };
         assert!(open().is_err(), "the lock is held");
         let started = std::time::Instant::now();
         reopen(open).unwrap();
