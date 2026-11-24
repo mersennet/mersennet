@@ -8,8 +8,9 @@ set -euo pipefail
 #
 # Downloads the latest release bundle, verifies its checksum, and runs the
 # bundle's install.sh (which accepts the same options: --data-dir DIR,
-# --rpc-public). Requires 64-bit Linux x86-64, glibc 2.34+ (Ubuntu 22.04+,
-# Debian 12+), systemd, curl and tar. Re-running upgrades an existing node.
+# --rpc-public). Requires 64-bit Linux on x86-64 or ARM64 (aarch64), glibc
+# 2.34+ (Ubuntu 22.04+, Debian 12+), systemd, curl and tar. Re-running
+# upgrades an existing node.
 
 BASE="${MERSENNET_DOWNLOADS:-https://mersennet.com/downloads}"
 
@@ -20,8 +21,12 @@ fi
 for tool in curl tar sha256sum systemctl; do
     command -v "$tool" >/dev/null 2>&1 || { echo "error: $tool is required" >&2; exit 1; }
 done
-arch="$(uname -m)"
-[[ "$arch" == "x86_64" ]] || { echo "error: this bundle is for x86_64 (you have $arch); build from source instead" >&2; exit 1; }
+# One bundle per architecture, all listed in the signed SHA256SUMS.
+case "$(uname -m)" in
+    x86_64|amd64) arch=x86_64 ;;
+    aarch64|arm64) arch=aarch64 ;;
+    *) echo "error: no release bundle for $(uname -m) (x86_64 and aarch64 are published); build from source instead" >&2; exit 1 ;;
+esac
 # getconf answers in one line; ldd is the fallback, read to the end. Under pipefail
 # `ldd --version | head -1` failed whenever ldd was still writing after head exited,
 # and `|| echo 0` then made the version "2.36<newline>0", refused as too old.
@@ -60,8 +65,8 @@ if command -v openssl >/dev/null 2>&1; then
 else
     echo "warning: openssl not found; skipping release signature check (checksums still verified)" >&2
 fi
-TARBALL="$(awk '$2 ~ /^mersennet-node-linux-x86_64-[0-9a-f]+\.tar\.gz$/ {print $2; exit}' SHA256SUMS)"
-[[ -n "$TARBALL" ]] || { echo "error: could not determine the current release from $BASE/SHA256SUMS" >&2; exit 1; }
+TARBALL="$(awk -v a="$arch" '$2 ~ ("^mersennet-node-linux-" a "-[0-9a-f]+[.]tar[.]gz$") {print $2; exit}' SHA256SUMS)"
+[[ -n "$TARBALL" ]] || { echo "error: the current release has no $arch bundle in $BASE/SHA256SUMS" >&2; exit 1; }
 echo "==> Downloading $BASE/$TARBALL"
 curl -fsSL -o "$TARBALL" "$BASE/$TARBALL"
 echo "==> Verifying checksum"
