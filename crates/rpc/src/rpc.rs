@@ -1171,11 +1171,22 @@ fn parse_block_params(
     };
 
     let number = match array.first() {
-        Some(Value::String(value)) if value == "latest" => {
+        Some(Value::String(value)) if value == "latest" || value == "pending" => {
             let engine = engine
                 .lock()
                 .map_err(|_| (id.clone(), "engine lock poisoned".to_string()))?;
             engine.latest_height()
+        }
+        Some(Value::String(value)) if value == "earliest" => 0,
+        // The highest block a 2/3 quorum finalized: never undone, unlike the
+        // head after a network split heals.
+        Some(Value::String(value)) if value == "finalized" || value == "safe" => {
+            let engine = engine
+                .lock()
+                .map_err(|_| (id.clone(), "engine lock poisoned".to_string()))?;
+            engine
+                .latest_finalized_height()
+                .ok_or((id.clone(), "finalized block not found".to_string()))?
         }
         Some(Value::String(value)) => {
             parse_hex_u64(value).map_err(|err| (id.clone(), err.to_string()))?
@@ -1873,6 +1884,53 @@ mod tests {
         let engine = Arc::new(Mutex::new(Engine::new_with_state(1, temp_dir.path())));
         let filters: FilterStore = Arc::new(Mutex::new(FilterState::new()));
         (temp_dir, engine, filters)
+    }
+
+    /// "finalized" and "safe" name the highest block a 2/3 quorum finalized
+    /// (indexers follow it: the head can be undone after a split heals);
+    /// "earliest" and "pending" are accepted too.
+    #[test]
+    fn get_block_by_number_serves_the_finalized_block() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let mut eng = Engine::new_with_state(1, temp_dir.path());
+        for _ in 0..3 {
+            eng.execute_block().expect("block");
+        }
+        let voters: Vec<Address> = (1..=4u8).map(|i| Address::from_slice(&[i; 20])).collect();
+        for v in &voters {
+            eng.add_validator(*v, U256::from(1_000_000u64)).unwrap();
+        }
+        let engine = Arc::new(Mutex::new(eng));
+        let filters: FilterStore = Arc::new(Mutex::new(FilterState::new()));
+        let number_of = |tag: &str| {
+            dispatch(
+                test_request("eth_getBlockByNumber", json!([tag, false])),
+                &engine,
+                &filters,
+            )
+            .map(|v| {
+                serde_json::from_str::<Value>(&v).expect("json")["result"]["number"]
+                    .as_str()
+                    .map(str::to_string)
+            })
+        };
+        let err = number_of("finalized").expect_err("nothing finalized yet");
+        assert!(
+            err.1.message.contains("finalized block not found"),
+            "{}",
+            err.1.message
+        );
+        let block2 = engine.lock().unwrap().block_by_number(2).unwrap().hash;
+        for v in &voters[..3] {
+            engine.lock().unwrap().record_finality_vote(2, block2, *v);
+        }
+        assert!(engine.lock().unwrap().is_height_finalized(2));
+        assert_eq!(number_of("finalized").unwrap(), Some("0x2".to_string()));
+        assert_eq!(number_of("safe").unwrap(), Some("0x2".to_string()));
+        // Accepted (this test chain stores no block 0, so the result is null).
+        assert!(number_of("earliest").is_ok());
+        let latest = number_of("latest").unwrap();
+        assert_eq!(number_of("pending").unwrap(), latest);
     }
 
     #[test]

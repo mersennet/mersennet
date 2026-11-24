@@ -1482,6 +1482,25 @@ impl Engine {
         self.finalized_heights.get(&height).copied()
     }
 
+    /// The highest block of our chain that a 2/3-stake quorum finalized
+    /// (finality covers its ancestors): the RPC's "finalized" and "safe"
+    /// block. Readers that must never see a block undone (indexers, points)
+    /// follow this instead of the head: after a network split heals, the
+    /// side that lost rolls back its unfinalized blocks. None until this
+    /// process has seen a quorum.
+    pub fn latest_finalized_height(&self) -> Option<u64> {
+        let mut heights: Vec<(u64, B256)> = self
+            .finalized_heights
+            .iter()
+            .map(|(h, f)| (*h, *f))
+            .collect();
+        heights.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        heights
+            .into_iter()
+            .find(|(h, f)| self.block_by_number(*h).map(|b| b.hash) == Some(*f))
+            .map(|(h, _)| h)
+    }
+
     /// `record_finality_vote` with the vote's signature, so a quorum can be
     /// kept as a finality certificate and served to peers (fork recovery).
     /// The caller recovered `voter` from `sig` (gossip) or signed it itself.
