@@ -1768,6 +1768,32 @@ impl Engine {
 
     /// Highest block height seen from the network (may be ahead of our applied
     /// head if we are syncing or wedged).
+    /// Whether a received block may raise the network head this node
+    /// believes in. That height decides whether the node produces, takes
+    /// checkpoints and resolves forks, and it never goes down, so it moves
+    /// only for a block of this chain, signed by a current validator, whose
+    /// hash re-derives from its contents. A block that fails any of these is
+    /// still handed to the ordinary import path, which refuses or buffers it.
+    /// Setups without validators (single node, development) keep the old
+    /// behaviour.
+    fn counts_toward_network_head(&self, block: &Block) -> bool {
+        if self.consensus.validators().is_empty() {
+            return true;
+        }
+        if block.chain_id != self.chain_id {
+            return false;
+        }
+        let Some((r, s, y)) = block.proposer_sig else {
+            return false;
+        };
+        let Ok(signer) = crypto::recover_block_proposer(block.number, block.hash, r, s, y) else {
+            return false;
+        };
+        signer == block.proposer
+            && !self.stake_of(signer).is_zero()
+            && self.header_commits_to_hash(block)
+    }
+
     pub fn highest_observed_height(&self) -> u64 {
         self.highest_observed_height
     }
@@ -3851,8 +3877,9 @@ impl Engine {
     pub fn import_block(&mut self, block: Block) {
         // Track the network's head regardless of whether we can apply this
         // block, so a behind/wedged validator knows not to produce (see
-        // `is_behind_network`).
-        if block.number > self.highest_observed_height {
+        // `is_behind_network`). Only an authentic block of this chain moves
+        // it (see `counts_toward_network_head`).
+        if block.number > self.highest_observed_height && self.counts_toward_network_head(&block) {
             self.highest_observed_height = block.number;
         }
         // Already applied — with one exception. If the state is committed at
@@ -6584,6 +6611,81 @@ mod reorg_tests {
             "the intact block still imports"
         );
         assert_eq!(a.get_balance(victim).unwrap(), one_mrsn);
+    }
+
+    /// The network head a node believes in (whether it produces, takes
+    /// checkpoints, resolves forks) moves only for an authentic block of its
+    /// chain: unsigned, signed by a non-validator, edited after signing, or
+    /// of another chain (validators keep their keys across a relaunch) leaves
+    /// it where it was. On every chain.
+    #[test]
+    fn only_an_authentic_block_of_this_chain_raises_the_network_head() {
+        let fresh = |chain: u64| {
+            let dir = tempdir().unwrap();
+            let sub = dir.path().join("engine");
+            std::fs::create_dir_all(&sub).unwrap();
+            let e = with_validators(Engine::new_with_backend(chain, sub, "redb"));
+            std::mem::forget(dir);
+            e
+        };
+        const FAR: u64 = 1_000_000;
+        for (chain, other) in [(19_937, 131_071), (131_071, 19_937)] {
+            let mut p = fresh(chain);
+            let honest = produce_as_leader(&mut p, 0);
+            let a = fresh(chain);
+            let far = |mut b: Block| {
+                b.number = FAR;
+                b
+            };
+
+            let mut unsigned = reseal(&a, far(honest.clone()));
+            unsigned.proposer_sig = None;
+
+            let (stranger_key, stranger) = crate::crypto::generate_keypair();
+            let mut by_stranger = far(honest.clone());
+            by_stranger.proposer = stranger;
+            by_stranger.coinbase = stranger;
+            by_stranger.hash = a.derive_block_hash_with(&by_stranger, Address::ZERO);
+            by_stranger.proposer_sig = Some(crate::crypto::sign_block_proposal(
+                FAR,
+                by_stranger.hash,
+                &stranger_key,
+            ));
+
+            // A validator's real signature over a hash the contents do not give.
+            let mut edited = reseal(&a, far(honest.clone()));
+            edited.timestamp += 1;
+
+            let mut of_other_chain = far(honest.clone());
+            of_other_chain.chain_id = other;
+            let of_other_chain = reseal(&a, of_other_chain);
+
+            for (what, bad) in [
+                ("an unsigned block", unsigned),
+                ("a block signed by a non-validator", by_stranger),
+                ("a block edited after signing", edited),
+                ("a block of another chain", of_other_chain),
+            ] {
+                let mut a = fresh(chain);
+                a.import_block(bad);
+                assert_eq!(
+                    a.highest_observed_height(),
+                    0,
+                    "chain {chain}: {what} is ignored"
+                );
+                assert!(
+                    !a.is_behind_network(2),
+                    "chain {chain}: {what} does not stop production"
+                );
+            }
+            let mut a = fresh(chain);
+            a.import_block(reseal(&a, far(honest.clone())));
+            assert_eq!(
+                a.highest_observed_height(),
+                FAR,
+                "chain {chain}: an authentic block counts"
+            );
+        }
     }
 
     #[test]

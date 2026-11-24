@@ -1610,6 +1610,7 @@ fn main() -> anyhow::Result<()> {
                 let eng = engine.clone();
                 let shutdown_wd = Arc::clone(&shutdown);
                 let wd = app_config.watchdog.clone();
+                let own_chain_id = app_config.engine.chain_id;
                 std::thread::Builder::new()
                     .name("liveness-watchdog".into())
                     .spawn(move || {
@@ -1617,19 +1618,38 @@ fn main() -> anyhow::Result<()> {
                         let mut last_head: u64 = 0;
                         let mut last_change = std::time::Instant::now();
                         let mut lock_failing_since: Option<std::time::Instant> = None;
+                        // The reference counts only when it serves this node's
+                        // chain: during a relaunch the same URL can still serve the
+                        // old chain, whose much higher head would read as "the
+                        // network moved on" and restart a healthy node in a loop.
                         let reference_head = |url: &str| -> Option<u64> {
                             if url.is_empty() {
                                 return None;
                             }
-                            let resp = ureq::post(url)
-                                .timeout(std::time::Duration::from_secs(8))
-                                .set("content-type", "application/json")
-                                .send_string(r#"{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}"#)
-                                .ok()?;
-                            let body = resp.into_string().ok()?;
-                            let v: serde_json::Value = serde_json::from_str(&body).ok()?;
-                            let hex = v.get("result")?.as_str()?;
-                            u64::from_str_radix(hex.trim_start_matches("0x"), 16).ok()
+                            let call = |method: &str| -> Option<u64> {
+                                let resp = ureq::post(url)
+                                    .timeout(std::time::Duration::from_secs(8))
+                                    .set("content-type", "application/json")
+                                    .send_string(&format!(
+                                        r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":[]}}"#
+                                    ))
+                                    .ok()?;
+                                let body = resp.into_string().ok()?;
+                                let v: serde_json::Value = serde_json::from_str(&body).ok()?;
+                                let hex = v.get("result")?.as_str()?;
+                                u64::from_str_radix(hex.trim_start_matches("0x"), 16).ok()
+                            };
+                            let chain = call("eth_chainId")?;
+                            if chain != own_chain_id {
+                                tracing::warn!(
+                                    reference = url,
+                                    reference_chain_id = chain,
+                                    chain_id = own_chain_id,
+                                    "watchdog reference RPC serves another chain; ignoring it"
+                                );
+                                return None;
+                            }
+                            call("eth_blockNumber")
                         };
                         loop {
                             if shutdown_wd.load(Ordering::SeqCst) {
