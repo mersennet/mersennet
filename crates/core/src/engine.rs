@@ -1705,9 +1705,13 @@ impl Engine {
                 v
             };
             if siblings.is_empty() {
-                // The other branch parts below what we can still see: at the
-                // bottom of the window, with the other branch preferred, only
-                // a heal helps (deeper than this node can roll back).
+                // The other branch parts below what we can still see (deeper
+                // than this node can roll back): only a heal helps, and only
+                // the side that clearly lost may take it. Both sides see just
+                // the window's part of each branch and their lengths race, so
+                // length and hash decide nothing here: a finalized block or
+                // more proposer stake does. Two equal halves split for longer
+                // than the window wait for an operator (reset one side).
                 // Walks whole branches: once, not every second after the
                 // node has asked for its heal.
                 if !fork_point_below
@@ -1720,7 +1724,7 @@ impl Engine {
                         .iter()
                         .filter(|b| b.parent_hash != ours.parent_hash && authentic(self, b))
                         .map(|b| self.competitor_branch(b.clone()))
-                        .any(|theirs| self.branch_beats(&theirs, &ours_branch));
+                        .any(|theirs| self.branch_outweighs(&theirs, &ours_branch));
                     if deeper {
                         self.mark_unrecoverable();
                     }
@@ -1834,6 +1838,24 @@ impl Engine {
     /// `resolve_unfinalized_split`): true when `a` beats `b`. A branch holding
     /// a finalized block wins; then proposer stake, length, lower hash.
     fn branch_beats(&self, a: &[Block], b: &[Block]) -> bool {
+        if self.branch_outweighs(a, b) {
+            return true;
+        }
+        if self.branch_outweighs(b, a) {
+            return false;
+        }
+        if a.len() != b.len() {
+            return a.len() > b.len();
+        }
+        match (a.first(), b.first()) {
+            (Some(x), Some(y)) => x.hash < y.hash,
+            _ => false,
+        }
+    }
+
+    /// The decisive part of fork choice: `a` holds a finalized block and `b`
+    /// does not, or (neither or both) `a` was proposed by more stake.
+    fn branch_outweighs(&self, a: &[Block], b: &[Block]) -> bool {
         let finalized = |branch: &[Block]| {
             branch
                 .iter()
@@ -1850,17 +1872,7 @@ impl Engine {
                 .into_iter()
                 .fold(U256::ZERO, |acc, p| acc.saturating_add(self.stake_of(p)))
         };
-        let (wa, wb) = (weight(a), weight(b));
-        if wa != wb {
-            return wa > wb;
-        }
-        if a.len() != b.len() {
-            return a.len() > b.len();
-        }
-        match (a.first(), b.first()) {
-            (Some(x), Some(y)) => x.hash < y.hash,
-            _ => false,
-        }
+        weight(a) > weight(b)
     }
 
     /// Set the scheduled activation height for the privacy hard
@@ -7578,6 +7590,47 @@ mod reorg_tests {
         );
         assert_eq!(a.block_number, 20);
         assert_eq!(a.evm.state.compute_state_root(), root_before(20));
+    }
+
+    /// Two branches that part below the rollback window. Equal halves: no
+    /// side may heal on length or hash (both see only part of each branch,
+    /// and both healing would take the whole network down), so neither asks.
+    /// A branch proposed by clearly more stake: the other side asks.
+    #[test]
+    fn beyond_the_window_only_the_outweighed_side_asks_for_a_heal() {
+        let vals = validators();
+        for (theirs_side, expect_heal) in [
+            (vec![vals[2], vals[3]], false),
+            (vec![vals[1], vals[2], vals[3]], true),
+        ] {
+            let mut a = with_validators(engine());
+            let mut b = with_validators(engine());
+            for _ in 0..10 {
+                let blk = produce_as_leader(&mut a, 0);
+                b.import_block(blk);
+            }
+            let deep = ROLLBACK_WINDOW as usize + 40;
+            let side_a = [vals[0]];
+            let side_a: &[Address] = if expect_heal {
+                &side_a
+            } else {
+                &[vals[0], vals[1]]
+            };
+            for _ in 0..deep {
+                produce_on_side(&mut a, side_a);
+            }
+            let b_branch: Vec<Block> = (0..deep + 5)
+                .map(|_| produce_on_side(&mut b, &theirs_side))
+                .collect();
+            for blk in &b_branch {
+                a.import_block(blk.clone());
+            }
+            let grace = std::time::Duration::ZERO;
+            for _ in 0..3 {
+                assert_eq!(a.resolve_unfinalized_split(grace), None);
+            }
+            assert_eq!(a.needs_heal(0), expect_heal, "other side {theirs_side:?}");
+        }
     }
 
     /// Equal proposer stake and equal length: the lower hash at the fork point
