@@ -1448,18 +1448,16 @@ impl Engine {
             }
             // Fork choice: if we applied a different block at this height,
             // the network has overruled us — roll back and follow.
-            match self.block_by_number(height).map(|b| b.hash) {
+            let local = self.block_by_number(height).map(|b| b.hash);
+            if local == Some(block_hash) {
                 // One of our blocks is final: whatever conflict we saw is over.
-                Some(local) if local == block_hash => self.unrecoverable_since = None,
-                Some(_) => {
-                    if self.reorg_to_finalized(height, block_hash) {
-                        self.unrecoverable_since = None;
-                    } else {
-                        self.mark_unrecoverable();
-                    }
-                }
-                None => {}
+                self.unrecoverable_since = None;
+            } else if local.is_some() && !self.reorg_to_finalized(height, block_hash) {
+                self.mark_unrecoverable();
             }
+            // After a rollback to this height we are not yet back on the
+            // finalized chain (its parent may differ too), so a heal already
+            // asked for stands; finality on one of our blocks clears it.
             // Bound memory: drop vote-tracking for heights well behind.
             let cutoff = height.saturating_sub(256);
             self.finality_votes.retain(|h, _| *h >= cutoff);
@@ -4316,6 +4314,14 @@ impl Engine {
                 // checkpoints on the way).
                 let (target, target_hash, ancestors) =
                     self.finalized_ancestry(parent_height, parent_hash);
+                // Joined: the lowest ancestor we hold attaches to our chain.
+                // Otherwise this is one step down a branch we do not hold
+                // whole, and may end below our checkpoints.
+                let joined = ancestors.iter().any(|b| {
+                    b.number == target
+                        && target > 0
+                        && self.block_by_number(target - 1).map(|x| x.hash) == Some(b.parent_hash)
+                });
                 tracing::warn!(
                     height,
                     block_hash = %next.hash,
@@ -4338,7 +4344,13 @@ impl Engine {
                     self.mark_unrecoverable();
                     break;
                 }
-                self.unrecoverable_since = None;
+                // A heal already asked for stands until we are back on the
+                // finalized chain: a step that cannot reach the fork point
+                // (below the window) must not reset it, or the node rolls
+                // back and forth in its window and never heals.
+                if joined {
+                    self.unrecoverable_since = None;
+                }
                 continue;
             }
             // Only a block that does not extend our head can fail on its parent.
@@ -7572,6 +7584,49 @@ mod reorg_tests {
             );
         }
         assert!(!a.needs_heal(0));
+    }
+
+    /// A node far down a branch the network did not finalize (the fork is
+    /// below its window) has asked for a heal. Finality on the other branch
+    /// then arrives where it holds only the top of that branch: the rollback
+    /// it can take is a step, not back onto the finalized chain, and must not
+    /// withdraw the heal (the 15-minute split test rolled back and forth
+    /// thousands of times instead).
+    #[test]
+    fn a_partial_rollback_toward_finality_keeps_the_heal_asked_for() {
+        let vals = validators();
+        let (side_a, side_b) = (vec![vals[0], vals[1]], vec![vals[2], vals[3]]);
+        let mut a = with_validators(engine());
+        let mut b = with_validators(engine());
+        for _ in 0..10 {
+            let blk = produce_as_leader(&mut a, 0);
+            b.import_block(blk);
+        }
+        let deep = ROLLBACK_WINDOW as usize + 40;
+        for _ in 0..deep {
+            produce_on_side(&mut a, &side_a);
+        }
+        let b_branch: Vec<Block> = (0..deep + 1)
+            .map(|_| produce_on_side(&mut b, &side_b))
+            .collect();
+        // Only the top of the other branch is known here (above 200).
+        for blk in b_branch.iter().filter(|x| x.number > 200) {
+            a.import_block(blk.clone());
+        }
+        a.mark_unrecoverable();
+        let next = b_branch
+            .iter()
+            .find(|x| x.number == a.block_number)
+            .unwrap()
+            .clone();
+        a.finalized_heights.insert(next.number, next.hash);
+        a.import_block(next);
+        assert!(
+            a.block_number <= 201,
+            "took the step down: {}",
+            a.block_number
+        );
+        assert!(a.needs_heal(0), "the heal asked for stands");
     }
 
     /// Two rollbacks in a row from the same sparse checkpoint, on a node
