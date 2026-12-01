@@ -502,9 +502,26 @@ struct StateCheckpoint {
     consensus: Consensus,
 }
 
-/// How many recent heights can be rolled back. Finality normally lands
-/// within the same block interval, so 1 would do; 16 covers a slow round.
+/// "Near the tip": a node this close to the network head takes checkpoints,
+/// audits imports and treats competing blocks as a live split (further
+/// behind it is replaying history).
 const REORG_DEPTH: usize = 16;
+
+/// How far back this node can roll its own blocks back by itself (fork
+/// choice after a network split heals, finality on another branch): a full
+/// checkpoint for each of the last `FINE_CHECKPOINTS` heights and one every
+/// `CHECKPOINT_STRIDE` heights back to `ROLLBACK_WINDOW`. Between two, the
+/// node restores the older one and re-applies its own blocks (it holds the
+/// last 2,048 in memory). About 16 full copies in all, as before, for a
+/// window 16 times deeper: a two-minute split (~60 blocks) heals by itself.
+/// Deeper forks go to the snapshot heal (exit 6).
+const ROLLBACK_WINDOW: u64 = 256;
+const FINE_CHECKPOINTS: u64 = 8;
+const CHECKPOINT_STRIDE: u64 = 32;
+/// Fork-point discovery asks peers for blocks this far below the lowest
+/// competing block it holds, each round, until the two branches' sibling
+/// blocks (same parent) are both known here.
+const FORK_PROBE_STEP: u64 = 64;
 
 /// What `Engine::apply_finality_certificate` did with a peer's certificate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1431,18 +1448,16 @@ impl Engine {
             }
             // Fork choice: if we applied a different block at this height,
             // the network has overruled us — roll back and follow.
-            match self.block_by_number(height).map(|b| b.hash) {
+            let local = self.block_by_number(height).map(|b| b.hash);
+            if local == Some(block_hash) {
                 // One of our blocks is final: whatever conflict we saw is over.
-                Some(local) if local == block_hash => self.unrecoverable_since = None,
-                Some(_) => {
-                    if self.reorg_to_finalized(height, block_hash) {
-                        self.unrecoverable_since = None;
-                    } else {
-                        self.mark_unrecoverable();
-                    }
-                }
-                None => {}
+                self.unrecoverable_since = None;
+            } else if local.is_some() && !self.reorg_to_finalized(height, block_hash) {
+                self.mark_unrecoverable();
             }
+            // After a rollback to this height we are not yet back on the
+            // finalized chain (its parent may differ too), so a heal already
+            // asked for stands; finality on one of our blocks clears it.
             // Bound memory: drop vote-tracking for heights well behind.
             let cutoff = height.saturating_sub(256);
             self.finality_votes.retain(|h, _| *h >= cutoff);
@@ -1463,6 +1478,25 @@ impl Engine {
     /// The finalized block hash for `height`, if any.
     pub fn finalized_hash(&self, height: u64) -> Option<B256> {
         self.finalized_heights.get(&height).copied()
+    }
+
+    /// The highest block of our chain that a 2/3-stake quorum finalized
+    /// (finality covers its ancestors): the RPC's "finalized" and "safe"
+    /// block. Readers that must never see a block undone (indexers, points)
+    /// follow this instead of the head: after a network split heals, the
+    /// side that lost rolls back its unfinalized blocks. None until this
+    /// process has seen a quorum.
+    pub fn latest_finalized_height(&self) -> Option<u64> {
+        let mut heights: Vec<(u64, B256)> = self
+            .finalized_heights
+            .iter()
+            .map(|(h, f)| (*h, *f))
+            .collect();
+        heights.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        heights
+            .into_iter()
+            .find(|(h, f)| self.block_by_number(*h).map(|b| b.hash) == Some(*f))
+            .map(|(h, _)| h)
     }
 
     /// `record_finality_vote` with the vote's signature, so a quorum can be
@@ -1582,7 +1616,7 @@ impl Engine {
     /// blocks and block-sync only asks above our head: without this, neither
     /// side would ever see the other's block at the fork point.
     pub fn fork_probe_height(&self) -> Option<u64> {
-        let depth = REORG_DEPTH as u64;
+        let depth = FORK_PROBE_STEP;
         let mut lowest: Option<u64> = self.wanted_certificate();
         for (h, alts) in &self.alt_blocks {
             if self.finalized_hash(*h).is_some() {
@@ -1596,7 +1630,11 @@ impl Engine {
                 lowest = Some(lowest.map_or(*h, |l| l.min(*h)));
             }
         }
-        lowest.map(|h| h.saturating_sub(depth).max(1))
+        lowest.map(|h| {
+            h.saturating_sub(depth)
+                .max(self.block_number.saturating_sub(ROLLBACK_WINDOW))
+                .max(1)
+        })
     }
 
     fn mark_unrecoverable(&mut self) {
@@ -1613,17 +1651,22 @@ impl Engine {
             .is_some_and(|t| t.elapsed().as_secs() >= min_secs)
     }
 
-    /// Tie-break for a split nothing will finalize (two validators on each
-    /// side of a 4-validator chain, or a failover race where the votes split):
-    /// when we hold a block at an unfinalized height and a sibling (same
-    /// parent, hash re-derives) has been known for `grace`, every node prefers
-    /// the lower hash. A node holding the higher one rolls back that height
-    /// and applies the lower; a validator that voted for the loser does not
-    /// vote at that height again, but votes for the winner's child, and
-    /// finality on the child covers its parent. The rule depends only on the
-    /// two hashes, so every node picks the same block whichever it applied.
-    /// Fork choice only: block validity and votes are unchanged. Returns the
-    /// height and the two hashes when it switched.
+    /// Fork choice for a split nothing has finalized: after a network
+    /// partition heals each side holds its own branch, and a failover race
+    /// leaves two blocks at one height. Every node prefers, between two
+    /// branches that part at the same height (sibling blocks with the same
+    /// parent): the one whose blocks were proposed by validators with more
+    /// stake (a partition side with more stake; never a lone validator's
+    /// private branch over a real side), then the longer one, then the lower
+    /// hash at the height where they part. The rule depends only on the two
+    /// branches, so every node that sees both picks the same one. A node on
+    /// the losing branch rolls back to the fork point (ROLLBACK_WINDOW) and
+    /// applies the winner; its validators vote the winner's blocks above the
+    /// heights they already voted, so finality resumes without anyone voting
+    /// twice at a height (finality on a block covers its ancestors). Fork
+    /// choice only: block validity and votes are unchanged; a finalized block
+    /// always wins (`record_finality_vote`). Returns the height and the two
+    /// hashes there when it switched.
     pub fn resolve_unfinalized_split(
         &mut self,
         grace: std::time::Duration,
@@ -1633,11 +1676,15 @@ impl Engine {
         // tip. They cannot be switched (no checkpoint) and must not count as
         // an unresolved split either.
         let catching_up =
-            self.highest_observed_height > self.latest_height().saturating_add(REORG_DEPTH as u64);
+            self.highest_observed_height > self.latest_height().saturating_add(ROLLBACK_WINDOW);
         let mut heights: Vec<u64> = self.alt_blocks.keys().copied().collect();
         heights.sort_unstable();
         self.split_seen_at
             .retain(|h, _| heights.binary_search(h).is_ok());
+        let window_floor = self.block_number.saturating_sub(ROLLBACK_WINDOW);
+        // A lower height where the two branches part (sibling blocks) owns
+        // the competing blocks above it.
+        let mut fork_point_below = false;
         for h in heights {
             if self.finalized_hash(h).is_some() {
                 continue;
@@ -1656,68 +1703,193 @@ impl Engine {
             let Some(seen) = self.split_seen_at.get(&h).copied() else {
                 continue;
             };
+            let alts: Vec<Block> = self.alt_blocks.get(&h).cloned().unwrap_or_default();
+            let authentic =
+                |e: &Self, b: &Block| b.hash != ours.hash && e.fork_candidate_authentic(b);
+            let siblings: Vec<Block> = alts
+                .iter()
+                .filter(|b| b.parent_hash == ours.parent_hash && authentic(self, b))
+                .cloned()
+                .collect();
+            let ours_branch: Vec<Block> = {
+                let mut v: Vec<Block> = self
+                    .chain
+                    .iter()
+                    .filter(|b| b.number >= h)
+                    .cloned()
+                    .collect();
+                v.sort_by_key(|b| b.number);
+                v
+            };
+            if siblings.is_empty() {
+                // The other branch parts below what we can still see (deeper
+                // than this node can roll back): only a heal helps, and only
+                // the side that clearly lost may take it. Both sides see just
+                // the window's part of each branch and their lengths race, so
+                // length and hash decide nothing here: a finalized block or
+                // more proposer stake does. Two equal halves split for longer
+                // than the window wait for an operator (reset one side).
+                // Walks whole branches: once, not every second after the
+                // node has asked for its heal.
+                if !fork_point_below
+                    && self.unrecoverable_since.is_none()
+                    && h <= window_floor.saturating_add(CHECKPOINT_STRIDE)
+                    && !catching_up
+                    && seen.elapsed() >= grace.saturating_mul(10)
+                {
+                    let deeper = alts
+                        .iter()
+                        .filter(|b| b.parent_hash != ours.parent_hash && authentic(self, b))
+                        .map(|b| self.competitor_branch(b.clone()))
+                        .any(|theirs| self.branch_outweighs(&theirs, &ours_branch));
+                    if deeper {
+                        self.mark_unrecoverable();
+                    }
+                }
+                continue;
+            }
+            fork_point_below = true;
             if seen.elapsed() < grace {
                 // The lowest split decides; wait for it rather than look higher.
                 return None;
             }
-            let best = self.alt_blocks.get(&h).and_then(|alts| {
-                alts.iter()
-                    .filter(|b| {
-                        b.parent_hash == ours.parent_hash
-                            && b.hash < ours.hash
-                            && self.header_commits_to_hash(b)
-                            && self.proposer_authenticated(b)
-                    })
-                    .min_by_key(|b| b.hash)
-                    .cloned()
-            });
-            let Some(best) = best else {
+            let theirs = siblings
+                .into_iter()
+                .map(|b| self.competitor_branch(b))
+                .reduce(|a, b| if self.branch_beats(&b, &a) { b } else { a })
+                .expect("at least one sibling");
+            if !self.branch_beats(&theirs, &ours_branch) {
                 continue;
-            };
-            // Only a height this process applied has a checkpoint to roll back
-            // to. Without one (a restart since, or deeper than the window) the
-            // node cannot switch; if the split outlasts ten grace periods the
-            // other side has the quorum's attention and only a heal helps.
-            if !self.checkpoints.iter().any(|c| c.height == h) {
+            }
+            if !self.can_roll_back_to(h) {
+                // A restart since, or deeper than the window: if the split
+                // outlasts ten grace periods, only a heal helps.
                 if !catching_up && seen.elapsed() >= grace.saturating_mul(10) {
                     self.mark_unrecoverable();
                 }
                 return None;
             }
+            let winner = theirs[0].hash;
             metrics::increment_counter!("mersennet_tiebreak_switch_total");
             tracing::warn!(
                 height = h,
                 ours = %ours.hash,
-                winner = %best.hash,
-                "TIE-BREAK: two blocks at an unfinalized height; following the lower hash, as every node does"
+                winner = %winner,
+                our_blocks = ours_branch.len(),
+                their_blocks = theirs.len(),
+                "FORK CHOICE: two branches part at an unfinalized height; following the one with more proposer stake (then the longer, then the lower hash), as every node does"
             );
-            if self.reorg_to_finalized(h, best.hash) {
-                self.unrecoverable_since = None;
-                // Keep the block we left, in case finality picks it after all.
-                self.remember_alt_block(ours.clone());
-                return Some((h, ours.hash, best.hash));
+            if !self.rollback_to(h) {
+                self.mark_unrecoverable();
+                return None;
             }
-            self.mark_unrecoverable();
-            return None;
+            self.import_buffer.retain(|k, _| *k >= h);
+            for b in theirs {
+                let n = b.number;
+                if let Some(alts) = self.alt_blocks.get_mut(&n) {
+                    alts.retain(|a| a.hash != b.hash);
+                }
+                self.import_buffer.remove(&n);
+                if let Err(err) = self.apply_imported_block(b) {
+                    // Block-sync supplies the rest of the branch.
+                    tracing::warn!(height = n, %err, "fork choice: stopped applying the winning branch");
+                    break;
+                }
+            }
+            // Keep the blocks we left (finality may still pick them) and give
+            // their transactions back to the mempool.
+            for b in &ours_branch {
+                for tx in &b.transactions {
+                    let _ = self.submit_tx(tx.clone());
+                }
+                self.remember_alt_block(b.clone());
+            }
+            self.unrecoverable_since = None;
+            self.fork_detected_at = None;
+            self.wanted_cert = None;
+            // A grace period on the new branch before this fork is weighed
+            // again: its validators' votes and blocks land first.
+            self.split_seen_at.insert(h, std::time::Instant::now());
+            return Some((h, ours.hash, winner));
         }
         None
     }
 
-    /// The checks `apply_imported_block` makes on a block's proposer: its
-    /// signature recovers to `block.proposer`, a staked validator elected
-    /// leader for that height at some round. For blocks not (yet) applied.
-    fn proposer_authenticated(&self, block: &Block) -> bool {
-        if block.number == 0 || self.consensus.validators().is_empty() {
+    /// The other branch that starts with `first` (a block we do not hold at
+    /// its height): `first` and then, height by height, the competing block
+    /// we know (remembered or buffered) whose parent is the previous one.
+    fn competitor_branch(&self, first: Block) -> Vec<Block> {
+        let mut branch = vec![first];
+        loop {
+            let last = branch.last().expect("non-empty");
+            let (next_height, parent) = (last.number + 1, last.hash);
+            let next = self
+                .alt_blocks
+                .get(&next_height)
+                .and_then(|alts| alts.iter().find(|b| b.parent_hash == parent).cloned())
+                .or_else(|| {
+                    self.import_buffer
+                        .get(&next_height)
+                        .filter(|b| b.parent_hash == parent)
+                        .cloned()
+                });
+            match next {
+                Some(b) if self.fork_candidate_authentic(&b) => branch.push(b),
+                _ => break,
+            }
+        }
+        branch
+    }
+
+    /// Whether a block of another branch may enter fork choice: a block of
+    /// this chain whose hash re-derives, signed by a staked validator. Not
+    /// the leader schedule: who leads a height depends on that branch's own
+    /// history (a split benches each side's absent validators on the other
+    /// side, so each side's rotation leaves out the other side's leaders).
+    /// The block is checked in full when it is applied after the rollback.
+    fn fork_candidate_authentic(&self, block: &Block) -> bool {
+        self.counts_toward_network_head(block)
+    }
+
+    /// Fork choice between two branches that part at the same height (see
+    /// `resolve_unfinalized_split`): true when `a` beats `b`. A branch holding
+    /// a finalized block wins; then proposer stake, length, lower hash.
+    fn branch_beats(&self, a: &[Block], b: &[Block]) -> bool {
+        if self.branch_outweighs(a, b) {
             return true;
         }
-        let Some((r, s, y)) = block.proposer_sig else {
+        if self.branch_outweighs(b, a) {
             return false;
+        }
+        if a.len() != b.len() {
+            return a.len() > b.len();
+        }
+        match (a.first(), b.first()) {
+            (Some(x), Some(y)) => x.hash < y.hash,
+            _ => false,
+        }
+    }
+
+    /// The decisive part of fork choice: `a` holds a finalized block and `b`
+    /// does not, or (neither or both) `a` was proposed by more stake.
+    fn branch_outweighs(&self, a: &[Block], b: &[Block]) -> bool {
+        let finalized = |branch: &[Block]| {
+            branch
+                .iter()
+                .any(|blk| self.finalized_hash(blk.number) == Some(blk.hash))
         };
-        crypto::recover_block_proposer(block.number, block.hash, r, s, y)
-            .is_ok_and(|a| a == block.proposer)
-            && !self.stake_of(block.proposer).is_zero()
-            && (0..MAX_LEADER_ROUND_WINDOW)
-                .any(|round| self.leader_for_height(block.number, round) == Some(block.proposer))
+        let (fa, fb) = (finalized(a), finalized(b));
+        if fa != fb {
+            return fa;
+        }
+        let weight = |branch: &[Block]| {
+            let proposers: std::collections::BTreeSet<Address> =
+                branch.iter().map(|blk| blk.proposer).collect();
+            proposers
+                .into_iter()
+                .fold(U256::ZERO, |acc, p| acc.saturating_add(self.stake_of(p)))
+        };
+        weight(a) > weight(b)
     }
 
     /// Set the scheduled activation height for the privacy hard
@@ -1768,6 +1940,32 @@ impl Engine {
 
     /// Highest block height seen from the network (may be ahead of our applied
     /// head if we are syncing or wedged).
+    /// Whether a received block may raise the network head this node
+    /// believes in. That height decides whether the node produces, takes
+    /// checkpoints and resolves forks, and it never goes down, so it moves
+    /// only for a block of this chain, signed by a current validator, whose
+    /// hash re-derives from its contents. A block that fails any of these is
+    /// still handed to the ordinary import path, which refuses or buffers it.
+    /// Setups without validators (single node, development) keep the old
+    /// behaviour.
+    fn counts_toward_network_head(&self, block: &Block) -> bool {
+        if self.consensus.validators().is_empty() {
+            return true;
+        }
+        if block.chain_id != self.chain_id {
+            return false;
+        }
+        let Some((r, s, y)) = block.proposer_sig else {
+            return false;
+        };
+        let Ok(signer) = crypto::recover_block_proposer(block.number, block.hash, r, s, y) else {
+            return false;
+        };
+        signer == block.proposer
+            && !self.stake_of(signer).is_zero()
+            && self.header_commits_to_hash(block)
+    }
+
     pub fn highest_observed_height(&self) -> u64 {
         self.highest_observed_height
     }
@@ -1787,9 +1985,18 @@ impl Engine {
         // Drop any checkpoint at or above this height (re-application after
         // a rollback, or a stale entry) and anything too deep.
         self.checkpoints.retain(|c| c.height < height);
-        while self.checkpoints.len() >= REORG_DEPTH {
-            self.checkpoints.pop_front();
-        }
+        // Every height for the last few blocks, then one per stride (see
+        // ROLLBACK_WINDOW): a deeper window for the same memory. The oldest
+        // one is kept too while inside the window: on a young chain, or right
+        // after a restart, it is the only one below a fork that started
+        // before the first stride height.
+        let oldest = self.checkpoints.iter().map(|c| c.height).min();
+        self.checkpoints.retain(|c| {
+            let age = height - c.height;
+            age < FINE_CHECKPOINTS
+                || (age <= ROLLBACK_WINDOW
+                    && (c.height.is_multiple_of(CHECKPOINT_STRIDE) || Some(c.height) == oldest))
+        });
         self.checkpoints.push_back(StateCheckpoint {
             height,
             evm_db: self.evm.db.clone(),
@@ -1800,7 +2007,7 @@ impl Engine {
             consensus: self.consensus.inner.clone(),
         });
         self.alt_blocks
-            .retain(|h, _| *h + (REORG_DEPTH as u64) >= height);
+            .retain(|h, _| *h + ROLLBACK_WINDOW >= height);
     }
 
     /// Remember a competing proposal for a height we already hold, so it can
@@ -1817,23 +2024,143 @@ impl Engine {
         }
     }
 
+    /// Whether a block applied at `height` gets a checkpoint first: every
+    /// height near the network head, every `CHECKPOINT_STRIDE`th within the
+    /// rollback window of it.
+    fn checkpoint_due(&self, height: u64) -> bool {
+        let behind = self.highest_observed_height.saturating_sub(height);
+        behind <= REORG_DEPTH as u64
+            || (behind <= ROLLBACK_WINDOW && height.is_multiple_of(CHECKPOINT_STRIDE))
+    }
+
+    /// Whether the state before `height` can be restored here: a checkpoint
+    /// taken before `height`, or an older one plus our own blocks from it up
+    /// to `height - 1` to re-apply.
+    fn can_roll_back_to(&self, height: u64) -> bool {
+        if height == 0 || height >= self.block_number {
+            return false;
+        }
+        if self.checkpoints.iter().any(|c| c.height == height) {
+            return true;
+        }
+        let Some(base) = self
+            .checkpoints
+            .iter()
+            .map(|c| c.height)
+            .filter(|h| *h < height)
+            .max()
+        else {
+            return false;
+        };
+        (base..height).all(|n| self.chain.iter().any(|b| b.number == n))
+    }
+
+    /// Restore the state before `height` and drop our blocks from `height`
+    /// on: from the checkpoint taken before `height`, or from an older one
+    /// and our own blocks re-applied up to `height - 1` (sparse checkpoints,
+    /// see ROLLBACK_WINDOW). Afterwards `block_number == height`. False (and
+    /// nothing changed) when no checkpoint reaches; false after a failed
+    /// re-application too, then the node is marked for a heal.
+    fn rollback_to(&mut self, height: u64) -> bool {
+        if !self.can_roll_back_to(height) {
+            return false;
+        }
+        let base = if self.checkpoints.iter().any(|c| c.height == height) {
+            height
+        } else {
+            self.checkpoints
+                .iter()
+                .map(|c| c.height)
+                .filter(|h| *h < height)
+                .max()
+                .expect("checked by can_roll_back_to")
+        };
+        let mut replay: Vec<Block> = self
+            .chain
+            .iter()
+            .filter(|b| b.number >= base && b.number < height)
+            .cloned()
+            .collect();
+        replay.sort_by_key(|b| b.number);
+        let pos = self
+            .checkpoints
+            .iter()
+            .position(|c| c.height == base)
+            .expect("base checkpoint exists");
+        let cp = self.checkpoints.remove(pos).expect("position exists");
+        self.restore_checkpoint(cp);
+        self.chain.retain(|b| b.number < base);
+        self.block_number = base;
+        // The replay re-takes the checkpoints it would take anyway; the base
+        // stays too, or a second rollback below the replayed heights (a node
+        // behind the head takes only the sparse ones) would find none.
+        if base < height && !self.checkpoint_due(base) {
+            self.checkpoint_before(base);
+        }
+        for b in replay {
+            let n = b.number;
+            if let Err(err) = self.apply_imported_block(b) {
+                tracing::error!(
+                    height = n,
+                    %err,
+                    "re-applying our own block during a rollback failed; the node needs a state resync"
+                );
+                self.mark_unrecoverable();
+                return false;
+            }
+        }
+        self.block_number == height
+    }
+
+    /// The ancestry of a finalized block's parent (`height`, `hash`; not our
+    /// block there) through the competing blocks we hold, walked down by
+    /// parent hash until it joins our chain. Returns the lowest height whose
+    /// finalized block is not ours (where to roll back to), that block's
+    /// hash, and the competing blocks found (finality covers them too).
+    fn finalized_ancestry(&self, height: u64, hash: B256) -> (u64, B256, Vec<Block>) {
+        let (mut h, mut want) = (height, hash);
+        let mut found = Vec::new();
+        while h > 0 {
+            let Some(b) = self
+                .alt_blocks
+                .get(&h)
+                .and_then(|alts| alts.iter().find(|b| b.hash == want))
+                .filter(|b| self.header_commits_to_hash(b))
+                .cloned()
+            else {
+                break;
+            };
+            let parent = b.parent_hash;
+            found.push(b);
+            let below = h - 1;
+            if self.block_by_number(below).map(|x| x.hash) == Some(parent)
+                || self.finalized_hash(below).is_some_and(|f| f != parent)
+            {
+                // Joins our chain here (or conflicts with finality: stop).
+                break;
+            }
+            h = below;
+            want = parent;
+        }
+        (h, want, found)
+    }
+
     /// Finality chose `finalized_hash` at `height` but we applied a different
     /// block there: roll back to the checkpoint taken before `height`, drop
     /// the orphaned blocks, and re-apply the canonical block if we have it
     /// (block-sync backfills otherwise). Returns false if the fork is deeper
     /// than our checkpoints — the watchdog's snapshot heal covers that.
     fn reorg_to_finalized(&mut self, height: u64, finalized_hash: B256) -> bool {
-        let Some(pos) = self.checkpoints.iter().position(|c| c.height == height) else {
+        if !self.can_roll_back_to(height) {
             metrics::increment_counter!("mersennet_reorg_too_deep_total");
             tracing::error!(
                 height,
                 %finalized_hash,
-                depth = REORG_DEPTH,
+                window = ROLLBACK_WINDOW,
                 "FORK DETECTED beyond reorg depth: finality conflicts with a block we can no longer roll back; state resync needed"
             );
             return false;
-        };
-        let cp = self.checkpoints.remove(pos).expect("position exists");
+        }
         let orphaned: Vec<Block> = self
             .chain
             .iter()
@@ -1841,12 +2168,9 @@ impl Engine {
             .cloned()
             .collect();
         let local_hash = orphaned.first().map(|b| b.hash).unwrap_or(B256::ZERO);
-
-        // Restore consensus state to just before `height`; the orphan's block
-        // record is overwritten when the canonical block at `height` is stored.
-        self.restore_checkpoint(cp);
-        self.chain.retain(|b| b.number < height);
-        self.block_number = height;
+        if !self.rollback_to(height) {
+            return false;
+        }
         // Give the orphaned blocks' transactions back to the mempool so they
         // are not lost if the canonical block did not include them.
         for b in &orphaned {
@@ -2526,6 +2850,12 @@ impl Engine {
     /// Consensus switch: precompiles authorise on the call frame's caller (0 = off).
     pub fn set_revert_reasons_height(&mut self, height: u64) {
         precompiles::set_revert_reasons_height(height);
+    }
+
+    /// Consensus switch: from this height a reverted call frame also undoes
+    /// the precompiles' changes inside it (0 = off).
+    pub fn set_precompile_rollback_height(&mut self, height: u64) {
+        precompiles::set_precompile_rollback_height(height);
     }
 
     pub fn set_frame_caller_height(&mut self, height: u64) {
@@ -3845,8 +4175,9 @@ impl Engine {
     pub fn import_block(&mut self, block: Block) {
         // Track the network's head regardless of whether we can apply this
         // block, so a behind/wedged validator knows not to produce (see
-        // `is_behind_network`).
-        if block.number > self.highest_observed_height {
+        // `is_behind_network`). Only an authentic block of this chain moves
+        // it (see `counts_toward_network_head`).
+        if block.number > self.highest_observed_height && self.counts_toward_network_head(&block) {
             self.highest_observed_height = block.number;
         }
         // Already applied — with one exception. If the state is committed at
@@ -3890,7 +4221,7 @@ impl Engine {
         // Already applied: if it is a *different* block for a recent height,
         // keep it — finality may pick it over ours (see reorg_to_finalized).
         if block.number < self.block_number {
-            if block.number + (REORG_DEPTH as u64) >= self.block_number
+            if block.number + ROLLBACK_WINDOW >= self.block_number
                 && self
                     .block_by_number(block.number)
                     .map(|b| b.hash != block.hash)
@@ -3976,21 +4307,55 @@ impl Engine {
                     );
                     break;
                 }
+                // Finality covers every ancestor: follow the parents down
+                // through the competing blocks we hold to where they join our
+                // chain, and roll back there at once (one height per round
+                // took minutes after a split, and could run out of
+                // checkpoints on the way).
+                let (target, target_hash, ancestors) =
+                    self.finalized_ancestry(parent_height, parent_hash);
+                // Joined: the lowest ancestor we hold attaches to our chain.
+                // Otherwise this is one step down a branch we do not hold
+                // whole, and may end below our checkpoints.
+                let joined = ancestors.iter().any(|b| {
+                    b.number == target
+                        && target > 0
+                        && self.block_by_number(target - 1).map(|x| x.hash) == Some(b.parent_hash)
+                });
                 tracing::warn!(
                     height,
                     block_hash = %next.hash,
                     %parent_hash,
-                    "a finalized block does not extend our head; rolling back to its parent"
+                    rollback_to = target,
+                    "a finalized block does not extend our head; rolling back to where its branch joins ours"
                 );
-                self.finalized_heights.insert(parent_height, parent_hash);
+                self.finalized_heights.insert(target, target_hash);
+                for b in ancestors {
+                    self.finalized_heights.insert(b.number, b.hash);
+                    if b.number > target {
+                        if let Some(alts) = self.alt_blocks.get_mut(&b.number) {
+                            alts.retain(|a| a.hash != b.hash);
+                        }
+                        self.import_buffer.insert(b.number, b);
+                    }
+                }
                 self.import_buffer.insert(height, next);
-                if !self.reorg_to_finalized(parent_height, parent_hash) {
+                if !self.reorg_to_finalized(target, target_hash) {
                     self.mark_unrecoverable();
                     break;
                 }
-                self.unrecoverable_since = None;
+                // A heal already asked for stands until we are back on the
+                // finalized chain: a step that cannot reach the fork point
+                // (below the window) must not reset it, or the node rolls
+                // back and forth in its window and never heals.
+                if joined {
+                    self.unrecoverable_since = None;
+                }
                 continue;
             }
+            // Only a block that does not extend our head can fail on its parent.
+            let mut failed_block =
+                (self.chain.last().map(|b| b.hash) != Some(next.parent_hash)).then(|| next.clone());
             if let Err(e) = self.apply_imported_block(next) {
                 let msg = e.to_string();
                 // A persistent parent-hash mismatch means this node is on a
@@ -4002,6 +4367,11 @@ impl Engine {
                 if msg.contains("parent hash mismatch") {
                     metrics::increment_counter!("mersennet_import_fork_detected_total");
                     self.fork_detected_at = Some(std::time::Instant::now());
+                    // Keep it: it is the first block of the other branch above
+                    // our head, which fork choice needs to see whole.
+                    if let Some(failed) = failed_block.take() {
+                        self.remember_alt_block(failed);
+                    }
                     // Nothing finalized this block here: ask peers for the
                     // votes that did (the sync loop fetches the certificate;
                     // once applied, the next delivery takes the rollback above).
@@ -4108,12 +4478,12 @@ impl Engine {
             .history_checkpoint
             .filter(|cp| cp.height == block.number);
         // Only worth a checkpoint near the tip; a replay of finalized
-        // history cannot be reorged. The history checkpoint's block is the
-        // exception: it is undone if the state it leads to is not the one it
-        // commits to (below).
-        if self.highest_observed_height <= block.number.saturating_add(REORG_DEPTH as u64)
-            || history_checkpoint.is_some()
-        {
+        // history cannot be reorged. Within the rollback window of the
+        // network head, the sparse ones still (a node behind the other side
+        // of a split keeps building on its own branch). The history
+        // checkpoint's block is the exception: it is undone if the state it
+        // leads to is not the one it commits to (below).
+        if self.checkpoint_due(block.number) || history_checkpoint.is_some() {
             self.checkpoint_before(block.number);
         }
 
@@ -6580,6 +6950,81 @@ mod reorg_tests {
         assert_eq!(a.get_balance(victim).unwrap(), one_mrsn);
     }
 
+    /// The network head a node believes in (whether it produces, takes
+    /// checkpoints, resolves forks) moves only for an authentic block of its
+    /// chain: unsigned, signed by a non-validator, edited after signing, or
+    /// of another chain (validators keep their keys across a relaunch) leaves
+    /// it where it was. On every chain.
+    #[test]
+    fn only_an_authentic_block_of_this_chain_raises_the_network_head() {
+        let fresh = |chain: u64| {
+            let dir = tempdir().unwrap();
+            let sub = dir.path().join("engine");
+            std::fs::create_dir_all(&sub).unwrap();
+            let e = with_validators(Engine::new_with_backend(chain, sub, "redb"));
+            std::mem::forget(dir);
+            e
+        };
+        const FAR: u64 = 1_000_000;
+        for (chain, other) in [(19_937, 131_071), (131_071, 19_937)] {
+            let mut p = fresh(chain);
+            let honest = produce_as_leader(&mut p, 0);
+            let a = fresh(chain);
+            let far = |mut b: Block| {
+                b.number = FAR;
+                b
+            };
+
+            let mut unsigned = reseal(&a, far(honest.clone()));
+            unsigned.proposer_sig = None;
+
+            let (stranger_key, stranger) = crate::crypto::generate_keypair();
+            let mut by_stranger = far(honest.clone());
+            by_stranger.proposer = stranger;
+            by_stranger.coinbase = stranger;
+            by_stranger.hash = a.derive_block_hash_with(&by_stranger, Address::ZERO);
+            by_stranger.proposer_sig = Some(crate::crypto::sign_block_proposal(
+                FAR,
+                by_stranger.hash,
+                &stranger_key,
+            ));
+
+            // A validator's real signature over a hash the contents do not give.
+            let mut edited = reseal(&a, far(honest.clone()));
+            edited.timestamp += 1;
+
+            let mut of_other_chain = far(honest.clone());
+            of_other_chain.chain_id = other;
+            let of_other_chain = reseal(&a, of_other_chain);
+
+            for (what, bad) in [
+                ("an unsigned block", unsigned),
+                ("a block signed by a non-validator", by_stranger),
+                ("a block edited after signing", edited),
+                ("a block of another chain", of_other_chain),
+            ] {
+                let mut a = fresh(chain);
+                a.import_block(bad);
+                assert_eq!(
+                    a.highest_observed_height(),
+                    0,
+                    "chain {chain}: {what} is ignored"
+                );
+                assert!(
+                    !a.is_behind_network(2),
+                    "chain {chain}: {what} does not stop production"
+                );
+            }
+            let mut a = fresh(chain);
+            a.import_block(reseal(&a, far(honest.clone())));
+            assert_eq!(
+                a.highest_observed_height(),
+                FAR,
+                "chain {chain}: an authentic block counts"
+            );
+        }
+    }
+
     #[test]
     fn from_the_switch_a_wallet_transaction_travels_with_its_envelope() {
         // EIP-1559 transfer on chain 131071 (crypto::rlp_decode tests).
@@ -6947,13 +7392,396 @@ mod reorg_tests {
         assert_eq!(a.evm.state.compute_state_root(), root);
     }
 
+    /// Produce the next block as a validator of `side` (the first failover
+    /// round whose elected leader is on that side), like one half of a
+    /// partitioned network.
+    fn produce_on_side(e: &mut Engine, side: &[Address]) -> Block {
+        let round = (0..MAX_LEADER_ROUND_WINDOW)
+            .find(|r| {
+                e.leader_for_height(e.block_number, *r)
+                    .is_some_and(|l| side.contains(&l))
+            })
+            .expect("a leader on this side");
+        produce_as_leader(e, round)
+    }
+
+    /// A network split heals by itself when nothing finalized either side:
+    /// two halves of the validator set build 30 and 60 blocks on their own
+    /// branches (deeper than the 16 full checkpoints of old), then see each
+    /// other's blocks. Both prefer the same branch (equal proposer stake, so
+    /// the longer one): the shorter side rolls back to the fork point through
+    /// a sparse checkpoint and its own blocks, applies the winner and ends on
+    /// the winner's head and state; the longer side keeps its branch.
+    #[test]
+    fn a_split_deeper_than_the_old_window_heals_by_fork_choice() {
+        // A sparse checkpoint below the fork point.
+        deep_split_heals(40);
+        // A young chain (or a node restarted just before the split): only
+        // its first checkpoint lies below the fork point.
+        deep_split_heals(12);
+    }
+
+    fn deep_split_heals(shared_blocks: usize) {
+        let vals = validators();
+        let (side_a, side_b) = (vec![vals[0], vals[1]], vec![vals[2], vals[3]]);
+        let alice = Address::from_slice(&[0x11; 20]);
+        let (bob, carol) = (
+            Address::from_slice(&[0x22; 20]),
+            Address::from_slice(&[0x33; 20]),
+        );
+        let mut a = with_validators(engine());
+        let mut b = with_validators(engine());
+        for e in [&mut a, &mut b] {
+            e.fund_account(alice, U256::from(10_000_000u64), 0);
+        }
+        for _ in 0..shared_blocks {
+            let blk = produce_as_leader(&mut a, 0);
+            b.import_block(blk);
+        }
+        assert_eq!(b.latest_height(), a.latest_height());
+        let fork_height = a.block_number;
+        // The split: each side spends differently and builds alone.
+        a.transfer(
+            alice,
+            bob,
+            U256::from(1_000u64),
+            21_000,
+            U256::from(1u64),
+            0,
+        )
+        .unwrap();
+        b.transfer(
+            alice,
+            carol,
+            U256::from(2_000u64),
+            21_000,
+            U256::from(1u64),
+            0,
+        )
+        .unwrap();
+        let mut a_branch: Vec<Block> = (0..30).map(|_| produce_on_side(&mut a, &side_a)).collect();
+        let mut b_branch: Vec<Block> = (0..30).map(|_| produce_on_side(&mut b, &side_b)).collect();
+        assert_ne!(a_branch[0].hash, b_branch[0].hash);
+        assert_eq!(a_branch[0].number, fork_height);
+        // The longer branch (60 blocks against 30) is the one with the higher
+        // hash where they part: only the length rule can pick it.
+        let a_longer = a_branch[0].hash > b_branch[0].hash;
+        if a_longer {
+            a_branch.extend((0..30).map(|_| produce_on_side(&mut a, &side_a)));
+        } else {
+            b_branch.extend((0..30).map(|_| produce_on_side(&mut b, &side_b)));
+        }
+        let (paid, unpaid, amount) = if a_longer {
+            (bob, carol, 1_000u64)
+        } else {
+            (carol, bob, 2_000u64)
+        };
+        let (long, short, long_branch, short_branch) = if a_longer {
+            (&mut a, &mut b, &a_branch, &b_branch)
+        } else {
+            (&mut b, &mut a, &b_branch, &a_branch)
+        };
+        // Healed: each side receives the other's blocks.
+        for blk in long_branch {
+            short.import_block(blk.clone());
+        }
+        for blk in short_branch {
+            long.import_block(blk.clone());
+        }
+        let grace = std::time::Duration::ZERO;
+        assert_eq!(
+            long.resolve_unfinalized_split(grace),
+            None,
+            "the longer side keeps its branch"
+        );
+        let switched = short
+            .resolve_unfinalized_split(grace)
+            .expect("the shorter side switches");
+        assert_eq!(
+            switched,
+            (fork_height, short_branch[0].hash, long_branch[0].hash)
+        );
+        assert_eq!(short.latest_height(), long.latest_height());
+        assert_eq!(
+            short.block_by_number(short.latest_height()).unwrap().hash,
+            long_branch[59].hash
+        );
+        assert_eq!(
+            short.evm.state.compute_state_root(),
+            long.evm.state.compute_state_root()
+        );
+        assert_eq!(short.get_balance(paid).unwrap(), U256::from(amount));
+        assert_eq!(
+            short.get_balance(unpaid).unwrap(),
+            U256::ZERO,
+            "the losing branch's transfer is undone"
+        );
+        // Nothing left to resolve on either side; the next block extends both.
+        assert_eq!(short.resolve_unfinalized_split(grace), None);
+        let next = produce_on_side(long, if a_longer { &side_a } else { &side_b });
+        short.import_block(next.clone());
+        assert_eq!(
+            short.block_by_number(next.number).map(|x| x.hash),
+            Some(next.hash)
+        );
+    }
+
+    /// Finality on the other branch reaches a node of the losing side, which
+    /// is behind the network head and holds the winner's blocks as
+    /// competitors: it rolls back once, to where the finalized branch joins
+    /// its own (finality covers every ancestor), and ends on the winner's
+    /// head and state without asking for a heal.
+    #[test]
+    fn finality_on_the_other_branch_rolls_back_to_the_fork_point_at_once() {
+        // A sparse checkpoint below the fork, and a young chain where only
+        // the oldest one is (the 6-node split test forked at block 21).
+        finality_on_the_other_branch_crosses(40);
+        finality_on_the_other_branch_crosses(12);
+    }
+
+    fn finality_on_the_other_branch_crosses(shared_blocks: usize) {
+        let vals = validators();
+        let (side_a, side_b) = (vec![vals[0], vals[1]], vec![vals[2], vals[3]]);
+        let mut a = with_validators(engine());
+        let mut b = with_validators(engine());
+        for _ in 0..shared_blocks {
+            let blk = produce_as_leader(&mut a, 0);
+            b.import_block(blk);
+        }
+        let fork_height = a.block_number;
+        let _: Vec<Block> = (0..30).map(|_| produce_on_side(&mut a, &side_a)).collect();
+        let b_branch: Vec<Block> = (0..60).map(|_| produce_on_side(&mut b, &side_b)).collect();
+        // The winner's blocks arrive (competitors below our head, the rest
+        // buffered); nothing switches by fork choice here.
+        for blk in &b_branch {
+            a.import_block(blk.clone());
+        }
+        assert!(a.block_by_number(fork_height).is_some());
+        assert_ne!(
+            a.block_by_number(fork_height).map(|x| x.hash),
+            Some(b_branch[0].hash)
+        );
+        // The network finalizes the winner's block at our next height (the
+        // certificate path records it); its delivery takes us across.
+        let next = b_branch[30].clone();
+        assert_eq!(next.number, a.block_number);
+        a.finalized_heights.insert(next.number, next.hash);
+        a.import_block(next);
+        assert_eq!(a.latest_height(), b.latest_height());
+        assert_eq!(
+            a.block_by_number(a.latest_height()).unwrap().hash,
+            b_branch[59].hash
+        );
+        assert_eq!(
+            a.evm.state.compute_state_root(),
+            b.evm.state.compute_state_root()
+        );
+        for blk in &b_branch[..30] {
+            assert_eq!(
+                a.finalized_hash(blk.number),
+                Some(blk.hash),
+                "ancestors finalized"
+            );
+        }
+        assert!(!a.needs_heal(0));
+    }
+
+    /// A node far down a branch the network did not finalize (the fork is
+    /// below its window) has asked for a heal. Finality on the other branch
+    /// then arrives where it holds only the top of that branch: the rollback
+    /// it can take is a step, not back onto the finalized chain, and must not
+    /// withdraw the heal (the 15-minute split test rolled back and forth
+    /// thousands of times instead).
+    #[test]
+    fn a_partial_rollback_toward_finality_keeps_the_heal_asked_for() {
+        let vals = validators();
+        let (side_a, side_b) = (vec![vals[0], vals[1]], vec![vals[2], vals[3]]);
+        let mut a = with_validators(engine());
+        let mut b = with_validators(engine());
+        for _ in 0..10 {
+            let blk = produce_as_leader(&mut a, 0);
+            b.import_block(blk);
+        }
+        let deep = ROLLBACK_WINDOW as usize + 40;
+        for _ in 0..deep {
+            produce_on_side(&mut a, &side_a);
+        }
+        let b_branch: Vec<Block> = (0..deep + 1)
+            .map(|_| produce_on_side(&mut b, &side_b))
+            .collect();
+        // Only the top of the other branch is known here (above 200).
+        for blk in b_branch.iter().filter(|x| x.number > 200) {
+            a.import_block(blk.clone());
+        }
+        a.mark_unrecoverable();
+        let next = b_branch
+            .iter()
+            .find(|x| x.number == a.block_number)
+            .unwrap()
+            .clone();
+        a.finalized_heights.insert(next.number, next.hash);
+        a.import_block(next);
+        assert!(
+            a.block_number <= 201,
+            "took the step down: {}",
+            a.block_number
+        );
+        assert!(a.needs_heal(0), "the heal asked for stands");
+    }
+
+    /// Two rollbacks in a row from the same sparse checkpoint, on a node
+    /// behind the network head (which takes only the sparse checkpoints when
+    /// it re-applies blocks): the second still finds the base.
+    #[test]
+    fn a_second_rollback_still_finds_the_sparse_checkpoint() {
+        let mut a = with_validators(engine());
+        let mut reference = with_validators(engine());
+        let mut roots = Vec::new();
+        for _ in 0..70 {
+            let blk = produce_as_leader(&mut a, 0);
+            reference.import_block(blk);
+            roots.push((
+                reference.block_number,
+                reference.evm.state.compute_state_root(),
+            ));
+        }
+        let root_before = |h: u64| {
+            roots
+                .iter()
+                .find(|(n, _)| *n == h)
+                .map(|(_, r)| *r)
+                .unwrap()
+        };
+        a.highest_observed_height = a.latest_height() + 100;
+        // Below the first stride height: only the oldest checkpoint (1) is
+        // below, and the replay from it re-takes none.
+        assert!(a.rollback_to(31));
+        assert_eq!(a.block_number, 31);
+        assert_eq!(a.evm.state.compute_state_root(), root_before(31));
+        assert!(
+            a.rollback_to(20),
+            "the base checkpoint survived the first rollback"
+        );
+        assert_eq!(a.block_number, 20);
+        assert_eq!(a.evm.state.compute_state_root(), root_before(20));
+    }
+
+    /// Two branches that part below the rollback window. Equal halves: no
+    /// side may heal on length or hash (both see only part of each branch,
+    /// and both healing would take the whole network down), so neither asks.
+    /// A branch proposed by clearly more stake: the other side asks.
+    #[test]
+    fn beyond_the_window_only_the_outweighed_side_asks_for_a_heal() {
+        let vals = validators();
+        for (theirs_side, expect_heal) in [
+            (vec![vals[2], vals[3]], false),
+            (vec![vals[1], vals[2], vals[3]], true),
+        ] {
+            let mut a = with_validators(engine());
+            let mut b = with_validators(engine());
+            for _ in 0..10 {
+                let blk = produce_as_leader(&mut a, 0);
+                b.import_block(blk);
+            }
+            let deep = ROLLBACK_WINDOW as usize + 40;
+            let side_a = [vals[0]];
+            let side_a: &[Address] = if expect_heal {
+                &side_a
+            } else {
+                &[vals[0], vals[1]]
+            };
+            for _ in 0..deep {
+                produce_on_side(&mut a, side_a);
+            }
+            let b_branch: Vec<Block> = (0..deep + 5)
+                .map(|_| produce_on_side(&mut b, &theirs_side))
+                .collect();
+            for blk in &b_branch {
+                a.import_block(blk.clone());
+            }
+            let grace = std::time::Duration::ZERO;
+            for _ in 0..3 {
+                assert_eq!(a.resolve_unfinalized_split(grace), None);
+            }
+            assert_eq!(a.needs_heal(0), expect_heal, "other side {theirs_side:?}");
+        }
+    }
+
+    /// Equal proposer stake and equal length: the lower hash at the fork point
+    /// wins on both sides, whichever branch each holds.
+    #[test]
+    fn equal_branches_are_settled_by_the_lower_hash_on_both_sides() {
+        let vals = validators();
+        let (side_a, side_b) = (vec![vals[0], vals[1]], vec![vals[2], vals[3]]);
+        let mut a = with_validators(engine());
+        let mut b = with_validators(engine());
+        for _ in 0..40 {
+            let blk = produce_as_leader(&mut a, 0);
+            b.import_block(blk);
+        }
+        let a_branch: Vec<Block> = (0..20).map(|_| produce_on_side(&mut a, &side_a)).collect();
+        let b_branch: Vec<Block> = (0..20).map(|_| produce_on_side(&mut b, &side_b)).collect();
+        for blk in &b_branch {
+            a.import_block(blk.clone());
+        }
+        for blk in &a_branch {
+            b.import_block(blk.clone());
+        }
+        let grace = std::time::Duration::ZERO;
+        let ra = a.resolve_unfinalized_split(grace);
+        let rb = b.resolve_unfinalized_split(grace);
+        assert!(ra.is_some() != rb.is_some(), "exactly one side switches");
+        let winner = if a_branch[0].hash < b_branch[0].hash {
+            &a_branch
+        } else {
+            &b_branch
+        };
+        for e in [&a, &b] {
+            assert_eq!(
+                e.block_by_number(e.latest_height()).unwrap().hash,
+                winner[19].hash
+            );
+        }
+        assert_eq!(
+            a.evm.state.compute_state_root(),
+            b.evm.state.compute_state_root()
+        );
+    }
+
+    /// A lone validator's private branch, however long, does not outweigh a
+    /// branch proposed by more stake.
+    #[test]
+    fn a_long_branch_of_one_proposer_loses_to_more_proposer_stake() {
+        let vals = validators();
+        let mut a = with_validators(engine());
+        let mut lone = with_validators(engine());
+        for _ in 0..40 {
+            let blk = produce_as_leader(&mut a, 0);
+            lone.import_block(blk);
+        }
+        let honest: Vec<Block> = (0..6)
+            .map(|_| produce_on_side(&mut a, &[vals[0], vals[1], vals[2]]))
+            .collect();
+        let private: Vec<Block> = (0..40)
+            .map(|_| produce_on_side(&mut lone, &[vals[3]]))
+            .collect();
+        for blk in &private {
+            a.import_block(blk.clone());
+        }
+        assert_eq!(a.resolve_unfinalized_split(std::time::Duration::ZERO), None);
+        assert_eq!(
+            a.block_by_number(a.latest_height()).unwrap().hash,
+            honest[5].hash
+        );
+    }
+
     /// A conflict deeper than the checkpoint window is reported, not applied.
     #[test]
     fn conflict_beyond_reorg_depth_is_left_to_the_heal_path() {
         let vals = validators();
         let mut a = with_validators(engine());
         let first = produce_as_leader(&mut a, 0);
-        for _ in 0..(REORG_DEPTH + 2) {
+        for _ in 0..(ROLLBACK_WINDOW + 2) {
             produce_as_leader(&mut a, 0);
         }
         let other = B256::from([9u8; 32]);
@@ -6962,7 +7790,7 @@ mod reorg_tests {
         }
         // Too deep: our block at height 1 stays, chain untouched.
         assert_eq!(a.block_by_number(1).unwrap().hash, first.hash);
-        assert_eq!(a.latest_height() as usize, REORG_DEPTH + 3);
+        assert_eq!(a.latest_height(), ROLLBACK_WINDOW + 3);
     }
 
     /// A validator that missed the network's blocks built its own at heights
@@ -7590,6 +8418,86 @@ mod open_validator_set_tests {
             last.proposer_sig = b.proposer_sig;
         }
         b
+    }
+
+    /// A network split benches each side's absent validators on the other
+    /// side (three missed leader slots), so the two sides elect leaders from
+    /// different rotations. Once the split heals, fork choice still weighs
+    /// the other branch (signed by staked validators; the leader schedule it
+    /// followed is its own history's) and the side on the losing branch
+    /// switches, ending on the other side's head, state and rotation.
+    #[test]
+    fn a_split_with_benched_leaders_on_each_side_still_heals() {
+        let mut prm = params();
+        prm.bench_height = 1;
+        prm.epoch_blocks = 1_800; // no epoch boundary (jail) inside the split
+        let (mut a, mut b) = (engine(), engine());
+        for e in [&mut a, &mut b] {
+            e.set_validator_set_params(prm.clone());
+        }
+        let (side_a, side_b) = ([addr(1), addr(2)], [addr(3), addr(4)]);
+        for _ in 0..12 {
+            let blk = produce(&mut a, 0, &[]);
+            b.maybe_epoch_transition(b.block_number);
+            b.import_block(blk);
+        }
+        assert_eq!(a.latest_height(), b.latest_height());
+        let fork_height = a.block_number;
+        let mut a_branch: Vec<Block> = (0..30).map(|_| produce(&mut a, 0, &side_b)).collect();
+        let mut b_branch: Vec<Block> = (0..30).map(|_| produce(&mut b, 0, &side_a)).collect();
+        let benched_a = a.benched_validators(a.block_number);
+        let benched_b = b.benched_validators(b.block_number);
+        assert!(
+            side_b.iter().all(|v| benched_a.contains(v)),
+            "{benched_a:?}"
+        );
+        assert!(
+            side_a.iter().all(|v| benched_b.contains(v)),
+            "{benched_b:?}"
+        );
+        // The longer branch has the higher hash where they part.
+        let a_longer = a_branch[0].hash > b_branch[0].hash;
+        if a_longer {
+            a_branch.extend((0..30).map(|_| produce(&mut a, 0, &side_b)));
+        } else {
+            b_branch.extend((0..30).map(|_| produce(&mut b, 0, &side_a)));
+        }
+        let (long, short, long_branch, short_branch) = if a_longer {
+            (&mut a, &mut b, &a_branch, &b_branch)
+        } else {
+            (&mut b, &mut a, &b_branch, &a_branch)
+        };
+        for blk in long_branch {
+            short.import_block(blk.clone());
+        }
+        for blk in short_branch {
+            long.import_block(blk.clone());
+        }
+        let grace = std::time::Duration::ZERO;
+        assert_eq!(
+            long.resolve_unfinalized_split(grace),
+            None,
+            "the longer side keeps its branch"
+        );
+        let switched = short
+            .resolve_unfinalized_split(grace)
+            .expect("the shorter side switches");
+        assert_eq!(
+            switched,
+            (fork_height, short_branch[0].hash, long_branch[0].hash)
+        );
+        assert_eq!(
+            short.block_by_number(short.latest_height()).map(|x| x.hash),
+            Some(long_branch[59].hash)
+        );
+        assert_eq!(
+            short.evm.state.compute_state_root(),
+            long.evm.state.compute_state_root()
+        );
+        assert_eq!(
+            short.leader_rotation(short.block_number),
+            long.leader_rotation(long.block_number)
+        );
     }
 
     /// Produce the next block the way the node does: it decides it leads the
@@ -9037,12 +9945,14 @@ mod fork_recovery_tests {
                 "{backend}"
             );
 
-            // Catching up without a checkpoint: history, not a split. No
-            // switch and no heal, however long it lasts.
+            // Catching up without a checkpoint (further behind than the
+            // rollback window): history, not a split. No switch and no heal,
+            // however long it lasts. Closer than that, a node on a branch it
+            // cannot undo asks for a heal (the shorter side of a long split).
             let (mut hi, lo) = split();
             hi.import_block(lo.clone());
             hi.checkpoints.clear();
-            hi.highest_observed_height = hi.latest_height() + 100;
+            hi.highest_observed_height = hi.latest_height() + ROLLBACK_WINDOW + 100;
             assert_eq!(
                 hi.resolve_unfinalized_split(grace),
                 None,
@@ -9170,9 +10080,9 @@ mod fork_recovery_tests {
             let blk = produce(&mut a);
             b.import_block(blk);
             let h = a.block_number;
-            // b runs off on its own branch for longer than REORG_DEPTH.
+            // b runs off on its own branch for longer than ROLLBACK_WINDOW.
             transfer(&mut b, 0, 2);
-            for _ in 0..(REORG_DEPTH as u64 + 2) {
+            for _ in 0..(ROLLBACK_WINDOW + 2) {
                 produce(&mut b);
             }
             transfer(&mut a, 0, 1);
@@ -9722,6 +10632,48 @@ mod frame_caller_tests {
         }
         e
     }
+    /// The tests here set the process-wide precompile switches (frame
+    /// caller, rollback): one at a time.
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Submit an unsigned transaction and produce the block as its elected
+    /// leader, signed as the node binary signs it (so it imports elsewhere).
+    fn tx_signed_block(
+        e: &mut Engine,
+        from: Address,
+        to: Option<Address>,
+        nonce: u64,
+        data: Vec<u8>,
+    ) -> Block {
+        e.submit_tx_unsigned(Transaction {
+            from,
+            to,
+            value: U256::ZERO,
+            data: Bytes::from(data),
+            gas_limit: 400_000,
+            gas_price: U256::from(2_000_000_000u64),
+            nonce,
+            chain_id: Some(e.chain_id),
+            ..Default::default()
+        })
+        .expect("tx accepted");
+        let leader = e.leader_for_height(e.block_number, 0).expect("leader");
+        let k = (1..=4u8)
+            .map(key)
+            .find(|k| crate::crypto::address_from_signing_key(k) == leader)
+            .expect("leader key");
+        e.set_local_validator(leader);
+        let mut b = e.execute_block().expect("produce");
+        b.proposer = leader;
+        b.coinbase = leader;
+        b.consensus.proposer = leader;
+        b.proposer_sig = Some(crate::crypto::sign_block_proposal(b.number, b.hash, &k));
+        b
+    }
+
     fn produce(e: &mut Engine) {
         let leader = e.leader_for_height(e.block_number, 0).expect("leader");
         e.set_local_validator(leader);
@@ -9778,6 +10730,7 @@ mod frame_caller_tests {
     /// transaction origin (legacy); from the switch it acts as itself.
     #[test]
     fn contracts_act_as_themselves_from_the_frame_caller_switch() {
+        let _serial = serial();
         let mut e = engine();
         let user = addr(9);
         e.fund_account(user, U256::from(10u64) * U256::from(MRSN), 0);
@@ -9872,6 +10825,238 @@ mod frame_caller_tests {
             .unwrap_or(U256::ZERO);
         assert_eq!(user_col_direct, U256::from(507u64));
         assert_eq!(e.mersennet_orders_open_orders(proxy).len(), 0);
+    }
+
+    /// Runtime that forwards its calldata to `target` with CALL and then,
+    /// whatever the call did, RETURNs (`fail = false`) or REVERTs with the
+    /// returned data.
+    fn calling_runtime(target: Address, fail: bool) -> Vec<u8> {
+        let mut code = hex::decode("366000600037600060003660006000").unwrap();
+        code.push(0x73); // PUSH20 target
+        code.extend_from_slice(target.as_slice());
+        code.extend_from_slice(&hex::decode("5af1503d600060003e3d6000").unwrap());
+        code.push(if fail { 0xfd } else { 0xf3 });
+        code
+    }
+
+    fn deploy_code(runtime: &[u8]) -> Vec<u8> {
+        let mut init = vec![
+            0x60,
+            runtime.len() as u8,
+            0x80,
+            0x60,
+            0x0b,
+            0x60,
+            0x00,
+            0x39,
+            0x60,
+            0x00,
+            0xf3,
+        ];
+        init.extend_from_slice(runtime);
+        init
+    }
+
+    /// From the switch, a call frame that reverts also undoes what the CLOB
+    /// and staking precompiles did inside it, and the events they recorded,
+    /// as the EVM undoes its own state; a frame that succeeds keeps them,
+    /// and a transaction calling a precompile directly works as before.
+    #[test]
+    fn a_reverted_call_undoes_the_precompile_changes_made_inside_it() {
+        let _serial = serial();
+        let mut e = engine();
+        let user = addr(9);
+        let mrsn = |n: u64| U256::from(n) * U256::from(MRSN);
+        e.fund_account(user, mrsn(1_000), 0);
+        let orders = crate::precompile_abi::MERSENNET_ORDERS_PRECOMPILE;
+        let staking = crate::precompile_abi::STAKING_PRECOMPILE;
+        // Contracts at the user's nonces 0..=3, funded before they exist.
+        let reverting = user.create(0);
+        let keeping = user.create(1);
+        let outer = user.create(2);
+        let staking_reverting = user.create(3);
+        let staking_keeping = user.create(4);
+        for a in [
+            reverting,
+            keeping,
+            outer,
+            staking_reverting,
+            staking_keeping,
+        ] {
+            e.fund_account(a, mrsn(100), 0);
+        }
+        tx(
+            &mut e,
+            user,
+            None,
+            0,
+            deploy_code(&calling_runtime(orders, true)),
+        );
+        tx(
+            &mut e,
+            user,
+            None,
+            1,
+            deploy_code(&calling_runtime(orders, false)),
+        );
+        tx(
+            &mut e,
+            user,
+            None,
+            2,
+            deploy_code(&calling_runtime(reverting, false)),
+        );
+        tx(
+            &mut e,
+            user,
+            None,
+            3,
+            deploy_code(&calling_runtime(staking, true)),
+        );
+        tx(
+            &mut e,
+            user,
+            None,
+            4,
+            deploy_code(&calling_runtime(staking, false)),
+        );
+        for a in [
+            reverting,
+            keeping,
+            outer,
+            staking_reverting,
+            staking_keeping,
+        ] {
+            assert!(!e.get_code(a).unwrap().is_empty(), "deployed");
+        }
+        let v5 = addr(5);
+        e.set_validator_set_params(crate::staking::ValidatorSetParams {
+            activation_height: 1,
+            ..Default::default()
+        });
+        e.orders
+            .state
+            .staking
+            .register_validator(Address::repeat_byte(0x55), v5, mrsn(1_000), 0, 1)
+            .unwrap();
+        let col = |e: &Engine, a: Address| {
+            e.orders
+                .state
+                .accounts
+                .get(&a)
+                .map(|x| x.collateral)
+                .unwrap_or(U256::ZERO)
+        };
+        let deposited_in_last_block = |e: &Engine| {
+            let b = e.block_number - 1;
+            e.domain_events_in_range(b, b, None, Some("collateral_deposited"))
+                .len()
+        };
+        let deposit = crate::precompile_abi::encode_deposit_collateral(U256::from(500u64));
+        let mut delegate = crate::precompile_abi::delegate_selector().to_vec();
+        delegate.extend_from_slice(&crate::precompile_abi::encode_u256(U256::from_be_slice(
+            v5.as_slice(),
+        )));
+        delegate.extend_from_slice(&crate::precompile_abi::encode_u256(mrsn(10)));
+
+        e.set_frame_caller_height(1);
+        // Before the switch the precompile's change outlives the revert.
+        tx(&mut e, user, Some(reverting), 5, deposit.clone());
+        assert_eq!(col(&e, reverting), U256::from(500u64), "before the switch");
+
+        let from = e.block_number;
+        e.set_precompile_rollback_height(from);
+        let escrow0 = e.get_balance(orders).unwrap();
+        let reverting_bal0 = e.get_balance(reverting).unwrap();
+
+        // 1. The contract deposits, then reverts: nothing stays.
+        tx(&mut e, user, Some(reverting), 6, deposit.clone());
+        assert_eq!(
+            col(&e, reverting),
+            U256::from(500u64),
+            "only the earlier deposit"
+        );
+        assert_eq!(e.get_balance(reverting).unwrap(), reverting_bal0);
+        assert_eq!(e.get_balance(orders).unwrap(), escrow0);
+        assert_eq!(deposited_in_last_block(&e), 0, "no event either");
+
+        // 2. An inner call deposits and reverts inside a transaction that
+        //    succeeds: the inner frame's change is undone.
+        tx(&mut e, user, Some(outer), 7, deposit.clone());
+        assert_eq!(col(&e, reverting), U256::from(500u64), "inner frame undone");
+        assert_eq!(e.get_balance(orders).unwrap(), escrow0);
+
+        // 3. A contract that succeeds keeps its deposit, paid from its balance.
+        let keeping_bal0 = e.get_balance(keeping).unwrap();
+        tx(&mut e, user, Some(keeping), 8, deposit.clone());
+        assert_eq!(col(&e, keeping), U256::from(500u64));
+        assert_eq!(
+            e.get_balance(keeping).unwrap(),
+            keeping_bal0 - U256::from(500u64)
+        );
+        assert_eq!(e.get_balance(orders).unwrap(), escrow0 + U256::from(500u64));
+        assert_eq!(deposited_in_last_block(&e), 1);
+
+        // 4. The staking precompile too: a delegation in a reverted frame is undone.
+        let staking_escrow0 = e.get_balance(staking).unwrap();
+        tx(&mut e, user, Some(staking_reverting), 9, delegate.clone());
+        assert_eq!(e.orders.state.staking.delegated_total(v5), U256::ZERO);
+        assert_eq!(e.get_balance(staking).unwrap(), staking_escrow0);
+        assert_eq!(e.get_balance(staking_reverting).unwrap(), mrsn(100));
+        // ... and kept when the frame succeeds.
+        tx(&mut e, user, Some(staking_keeping), 10, delegate);
+        assert_eq!(e.orders.state.staking.delegated_total(v5), mrsn(10));
+        assert_eq!(e.get_balance(staking).unwrap(), staking_escrow0 + mrsn(10));
+
+        // 5. A direct transaction to the precompile works as before.
+        tx(&mut e, user, Some(orders), 11, deposit);
+        assert_eq!(col(&e, user), U256::from(500u64));
+        e.set_precompile_rollback_height(0);
+    }
+
+    /// Producer and importer agree on the state across reverted contract
+    /// calls into the precompiles from the switch.
+    #[test]
+    fn producer_and_importer_agree_on_reverted_precompile_calls() {
+        let _serial = serial();
+        let user = addr(9);
+        let mrsn = |n: u64| U256::from(n) * U256::from(MRSN);
+        let orders = crate::precompile_abi::MERSENNET_ORDERS_PRECOMPILE;
+        let reverting = user.create(0);
+        let outer = user.create(1);
+        let setup = || {
+            let mut e = engine();
+            e.fund_account(user, mrsn(1_000), 0);
+            for a in [reverting, outer] {
+                e.fund_account(a, mrsn(100), 0);
+            }
+            e
+        };
+        let mut p = setup();
+        let mut c = setup();
+        p.set_frame_caller_height(1);
+        p.set_precompile_rollback_height(3);
+        let deposit = crate::precompile_abi::encode_deposit_collateral(U256::from(500u64));
+        let calls: Vec<(Option<Address>, Vec<u8>)> = vec![
+            (None, deploy_code(&calling_runtime(orders, true))),
+            (None, deploy_code(&calling_runtime(reverting, false))),
+            (Some(reverting), deposit.clone()),
+            (Some(outer), deposit.clone()),
+            (Some(orders), deposit),
+        ];
+        for (nonce, (to, data)) in calls.into_iter().enumerate() {
+            let b = tx_signed_block(&mut p, user, to, nonce as u64, data);
+            c.import_block(b.clone());
+            assert_eq!(c.latest_height(), b.number, "imported #{}", b.number);
+            assert_eq!(
+                c.evm.state.compute_state_root(),
+                p.evm.state.compute_state_root(),
+                "state roots agree at #{}",
+                b.number
+            );
+            assert_eq!(c.orders.state.accounts.len(), p.orders.state.accounts.len());
+        }
+        p.set_precompile_rollback_height(0);
     }
 }
 

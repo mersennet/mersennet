@@ -96,6 +96,100 @@ pub fn revert_reasons_active(height: u64) -> bool {
     switch > 0 && height >= switch
 }
 
+// ---------------------------------------------------------------------------
+// Precompile state follows the EVM's call frames.
+//
+// The CLOB and staking precompiles keep their state (accounts, collateral,
+// orders, positions, the staking registry) in `MersennetOrdersState`, outside
+// the EVM journal, while the MRSN they move is journaled. From
+// `precompile_rollback_height`, a call frame that ends in a revert or a halt
+// also undoes every change the precompiles made inside it (and the events
+// they recorded), exactly as the EVM undoes its own state: the first time a
+// precompile is called inside a contract frame, the state is copied; the
+// frame that fails puts the copy back; a frame that succeeds hands its copy
+// to its parent, which keeps the earliest. A transaction that calls a
+// precompile directly needs no copy: nothing runs after the precompile in it.
+// ---------------------------------------------------------------------------
+
+/// Consensus switch: 0 = off (precompile state outlives a reverted frame).
+static PRECOMPILE_ROLLBACK_HEIGHT: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_precompile_rollback_height(height: u64) {
+    PRECOMPILE_ROLLBACK_HEIGHT.store(height, Ordering::SeqCst);
+}
+
+pub fn precompile_rollback_height() -> u64 {
+    PRECOMPILE_ROLLBACK_HEIGHT.load(Ordering::SeqCst)
+}
+
+fn precompile_rollback_active(height: u64) -> bool {
+    let switch = precompile_rollback_height();
+    switch > 0 && height >= switch
+}
+
+/// The precompile state before the first change inside a frame, with how
+/// many events had been recorded by then.
+struct OrdersCopy {
+    state: MersennetOrdersState,
+    events: usize,
+}
+
+thread_local! {
+    /// One entry per open contract frame of the running transaction: the
+    /// copy taken before the first precompile change inside it, if any.
+    static FRAME_COPIES: std::cell::RefCell<Vec<Option<Box<OrdersCopy>>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn copy_orders() -> Option<Box<OrdersCopy>> {
+    let state = with_orders(|s| s.clone()).ok()?;
+    let events = MERSENNET_ORDERS_EVENTS.lock().ok()?.len();
+    Some(Box::new(OrdersCopy { state, events }))
+}
+
+fn restore_orders(copy: Box<OrdersCopy>) {
+    let OrdersCopy { state, events } = *copy;
+    let _ = with_orders(|s| *s = state);
+    if let Ok(mut buffer) = MERSENNET_ORDERS_EVENTS.lock() {
+        buffer.truncate(events);
+    }
+}
+
+/// A precompile is about to run: inside a contract frame, copy the state
+/// for the innermost frame unless it already holds an earlier copy.
+fn copy_before_precompile() {
+    FRAME_COPIES.with(|frames| {
+        let mut frames = frames.borrow_mut();
+        if let Some(top) = frames.last_mut()
+            && top.is_none()
+        {
+            *top = copy_orders();
+        }
+    });
+}
+
+/// A contract frame ended: undo the precompile changes made inside it if it
+/// failed, else hand its copy to the parent frame.
+fn settle_frame(succeeded: bool) {
+    FRAME_COPIES.with(|frames| {
+        let mut frames = frames.borrow_mut();
+        let Some(copy) = frames.pop() else {
+            return;
+        };
+        match (succeeded, copy) {
+            (false, Some(copy)) => restore_orders(copy),
+            (true, Some(copy)) => {
+                if let Some(parent) = frames.last_mut()
+                    && parent.is_none()
+                {
+                    *parent = Some(copy);
+                }
+            }
+            (_, None) => {}
+        }
+    });
+}
+
 /// Gas a reverted stateful-precompile call is charged from the switch: the
 /// base cost of the cheapest mutating call. Deterministic and independent of
 /// how far the call got before the check that refused it.
@@ -278,8 +372,24 @@ pub fn register_mersennet_orders_precompile(handler: &mut EvmHandler<'_, (), InM
         let target = inputs.target_address;
         let gas_limit = inputs.gas_limit;
         let height = ctx.evm.env.block.number.saturating_to::<u64>();
+        let rollback = precompile_rollback_active(height);
+        if rollback {
+            if ctx.evm.journaled_state.depth == 0 {
+                // A new transaction: no frame of an earlier one is open.
+                FRAME_COPIES.with(|frames| frames.borrow_mut().clear());
+            }
+            let stateful = [inputs.target_address, inputs.bytecode_address]
+                .iter()
+                .any(|a| *a == MERSENNET_ORDERS_PRECOMPILE || *a == STAKING_PRECOMPILE);
+            if stateful {
+                copy_before_precompile();
+            }
+        }
         let mut out = prev_call(ctx, inputs);
         CURRENT_FRAME.with(|c| c.set(None));
+        if rollback && matches!(out, Ok(FrameOrResult::Frame(_))) {
+            FRAME_COPIES.with(|frames| frames.borrow_mut().push(None));
+        }
         // A refused CLOB/staking call becomes a reasoned revert from the switch.
         if (target == MERSENNET_ORDERS_PRECOMPILE || target == STAKING_PRECOMPILE)
             && revert_reasons_active(height)
@@ -296,6 +406,35 @@ pub fn register_mersennet_orders_precompile(handler: &mut EvmHandler<'_, (), InM
             take_business_error();
         }
         out
+    });
+    let prev_call_return = handler.execution.call_return.clone();
+    handler.execution.call_return = Arc::new(move |ctx, frame, result| {
+        let height = ctx.evm.env.block.number.saturating_to::<u64>();
+        if precompile_rollback_active(height) {
+            settle_frame(result.result.is_ok());
+        }
+        prev_call_return(ctx, frame, result)
+    });
+    let prev_create = handler.execution.create.clone();
+    handler.execution.create = Arc::new(move |ctx, inputs| {
+        let height = ctx.evm.env.block.number.saturating_to::<u64>();
+        let rollback = precompile_rollback_active(height);
+        if rollback && ctx.evm.journaled_state.depth == 0 {
+            FRAME_COPIES.with(|frames| frames.borrow_mut().clear());
+        }
+        let out = prev_create(ctx, inputs);
+        if rollback && matches!(out, Ok(FrameOrResult::Frame(_))) {
+            FRAME_COPIES.with(|frames| frames.borrow_mut().push(None));
+        }
+        out
+    });
+    let prev_create_return = handler.execution.create_return.clone();
+    handler.execution.create_return = Arc::new(move |ctx, frame, result| {
+        let height = ctx.evm.env.block.number.saturating_to::<u64>();
+        if precompile_rollback_active(height) {
+            settle_frame(result.result.is_ok());
+        }
+        prev_create_return(ctx, frame, result)
     });
     let prev_load = handler.pre_execution.load_precompiles.clone();
     handler.pre_execution.load_precompiles = Arc::new(move || {

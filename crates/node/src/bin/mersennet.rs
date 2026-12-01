@@ -99,21 +99,33 @@ fn compact_state_cli(args: Vec<String>) -> anyhow::Result<()> {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--keep-blocks" => {
-                let v = it.next().ok_or_else(|| anyhow::anyhow!("--keep-blocks needs a number"))?;
-                keep = Some(v.parse().map_err(|_| anyhow::anyhow!("--keep-blocks needs a number, got '{v}'"))?);
+                let v = it
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--keep-blocks needs a number"))?;
+                keep = Some(
+                    v.parse()
+                        .map_err(|_| anyhow::anyhow!("--keep-blocks needs a number, got '{v}'"))?,
+                );
             }
             other if dir.is_none() && !other.starts_with("--") => dir = Some(other.into()),
             other => anyhow::bail!("--compact-state: unexpected argument '{other}'\n\n{USAGE}"),
         }
     }
     let dir = dir.ok_or_else(|| anyhow::anyhow!("--compact-state needs the state directory"))?;
-    let dir = dir.canonicalize().map_err(|e| anyhow::anyhow!("{}: {e}", dir.display()))?;
+    let dir = dir
+        .canonicalize()
+        .map_err(|e| anyhow::anyhow!("{}: {e}", dir.display()))?;
     let mut dst = dir.clone().into_os_string();
     dst.push(".compact");
     let dst = std::path::PathBuf::from(dst);
     let started = std::time::Instant::now();
-    println!("compacting {} into {}{}", dir.display(), dst.display(),
-        keep.map(|k| format!(" (keeping the most recent {k} blocks)")).unwrap_or_default());
+    println!(
+        "compacting {} into {}{}",
+        dir.display(),
+        dst.display(),
+        keep.map(|k| format!(" (keeping the most recent {k} blocks)"))
+            .unwrap_or_default()
+    );
     let report = mersennet::compact::compact_state(&dir, &dst, keep, |line| println!("{line}"))
         .inspect_err(|_| {
             let _ = std::fs::remove_dir_all(&dst);
@@ -121,9 +133,19 @@ fn compact_state_cli(args: Vec<String>) -> anyhow::Result<()> {
     println!(
         "done in {}s: head {}, block floor {}, other files copied: {}",
         started.elapsed().as_secs(),
-        report.latest_height.map(|h| h.to_string()).unwrap_or_else(|| "-".into()),
-        report.block_floor.map(|h| h.to_string()).unwrap_or_else(|| "none".into()),
-        if report.other_files.is_empty() { "none".into() } else { report.other_files.join(", ") }
+        report
+            .latest_height
+            .map(|h| h.to_string())
+            .unwrap_or_else(|| "-".into()),
+        report
+            .block_floor
+            .map(|h| h.to_string())
+            .unwrap_or_else(|| "none".into()),
+        if report.other_files.is_empty() {
+            "none".into()
+        } else {
+            report.other_files.join(", ")
+        }
     );
     Ok(())
 }
@@ -393,6 +415,11 @@ fn main() -> anyhow::Result<()> {
     );
     engine.set_frame_caller_height(app_config.mersennet_orders.frame_caller_height);
     engine.set_revert_reasons_height(app_config.mersennet_orders.revert_reasons_height);
+    engine.set_precompile_rollback_height(
+        app_config
+            .mersennet_orders
+            .precompile_rollback_height_for(app_config.engine.chain_id),
+    );
     engine.set_settlement_params(
         app_config.mersennet_orders.settlement_height,
         app_config.mersennet_orders.settlement_initial_margin_bps,
@@ -1583,6 +1610,7 @@ fn main() -> anyhow::Result<()> {
                 let eng = engine.clone();
                 let shutdown_wd = Arc::clone(&shutdown);
                 let wd = app_config.watchdog.clone();
+                let own_chain_id = app_config.engine.chain_id;
                 std::thread::Builder::new()
                     .name("liveness-watchdog".into())
                     .spawn(move || {
@@ -1590,19 +1618,38 @@ fn main() -> anyhow::Result<()> {
                         let mut last_head: u64 = 0;
                         let mut last_change = std::time::Instant::now();
                         let mut lock_failing_since: Option<std::time::Instant> = None;
+                        // The reference counts only when it serves this node's
+                        // chain: during a relaunch the same URL can still serve the
+                        // old chain, whose much higher head would read as "the
+                        // network moved on" and restart a healthy node in a loop.
                         let reference_head = |url: &str| -> Option<u64> {
                             if url.is_empty() {
                                 return None;
                             }
-                            let resp = ureq::post(url)
-                                .timeout(std::time::Duration::from_secs(8))
-                                .set("content-type", "application/json")
-                                .send_string(r#"{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}"#)
-                                .ok()?;
-                            let body = resp.into_string().ok()?;
-                            let v: serde_json::Value = serde_json::from_str(&body).ok()?;
-                            let hex = v.get("result")?.as_str()?;
-                            u64::from_str_radix(hex.trim_start_matches("0x"), 16).ok()
+                            let call = |method: &str| -> Option<u64> {
+                                let resp = ureq::post(url)
+                                    .timeout(std::time::Duration::from_secs(8))
+                                    .set("content-type", "application/json")
+                                    .send_string(&format!(
+                                        r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":[]}}"#
+                                    ))
+                                    .ok()?;
+                                let body = resp.into_string().ok()?;
+                                let v: serde_json::Value = serde_json::from_str(&body).ok()?;
+                                let hex = v.get("result")?.as_str()?;
+                                u64::from_str_radix(hex.trim_start_matches("0x"), 16).ok()
+                            };
+                            let chain = call("eth_chainId")?;
+                            if chain != own_chain_id {
+                                tracing::warn!(
+                                    reference = url,
+                                    reference_chain_id = chain,
+                                    chain_id = own_chain_id,
+                                    "watchdog reference RPC serves another chain; ignoring it"
+                                );
+                                return None;
+                            }
+                            call("eth_blockNumber")
                         };
                         loop {
                             if shutdown_wd.load(Ordering::SeqCst) {

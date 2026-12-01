@@ -207,6 +207,32 @@ pub fn default_history_checkpoint(chain_id: u64) -> Option<HistoryCheckpoint> {
     }
 }
 
+/// The 131071 switch for `default_precompile_rollback_height`: block
+/// 4,567,200, the first block of epoch 2537 (about 11:50 UTC on Mon 30 Nov
+/// 2026 at 2.065 s a block).
+pub const SWITCH_4567200: u64 = 4_567_200;
+
+/// `mersennet_orders.precompile_rollback_height` when the config leaves it at
+/// 0, so a node upgraded by swapping the binary alone switches too.
+pub fn default_precompile_rollback_height(chain_id: u64) -> u64 {
+    match chain_id {
+        131071 => SWITCH_4567200,
+        _ => 0,
+    }
+}
+
+impl MersennetOrdersConfig {
+    /// The precompile rollback switch in force: the config's, else the
+    /// chain's built-in height.
+    pub fn precompile_rollback_height_for(&self, chain_id: u64) -> u64 {
+        if self.precompile_rollback_height == 0 {
+            default_precompile_rollback_height(chain_id)
+        } else {
+            self.precompile_rollback_height
+        }
+    }
+}
+
 /// The 131071 switch for the rules below: block 3,720,600, the first block of
 /// epoch 2067 (about 12:00 UTC on Tue 10 Nov 2026).
 pub const SWITCH_3720600: u64 = 3_720_600;
@@ -377,6 +403,12 @@ pub struct MersennetOrdersConfig {
     /// (300k per refused order; 530k of them a day on 20–25 Sep). 0 = off.
     #[serde(default)]
     pub revert_reasons_height: u64,
+    /// Consensus switch: from this height a call frame that reverts or halts
+    /// also undoes the changes the CLOB and staking precompiles made inside
+    /// it (`precompiles::set_precompile_rollback_height`). 0 = the chain's
+    /// built-in height (`default_precompile_rollback_height`).
+    #[serde(default)]
+    pub precompile_rollback_height: u64,
     /// Consensus switch: from this height one collateral unit is one MRSN
     /// (deposits escrow amount × 1e18 wei), realized PnL settles into
     /// collateral at every fill, and the margin parameters below replace
@@ -753,6 +785,7 @@ impl Default for MersennetOrdersConfig {
             price_rescales: Vec::new(),
             frame_caller_height: 0,
             revert_reasons_height: 0,
+            precompile_rollback_height: 0,
             settlement_height: 0,
             settlement_initial_margin_bps: 0,
             settlement_maintenance_margin_bps: 0,

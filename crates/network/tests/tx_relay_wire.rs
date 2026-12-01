@@ -173,3 +173,45 @@ fn stored_transaction_without_envelope_still_loads() {
         "an absent envelope is not written"
     );
 }
+
+/// An order placed from a wallet (legacy EIP-155 and EIP-1559, chain 19937,
+/// throwaway key) relays in one datagram small enough to cross paths that
+/// drop IP fragments, and the receiver rebuilds the same transaction from it.
+/// The full wire form (parsed fields and envelope) was about 1.8 KB, above
+/// the 1,472 bytes of one Ethernet datagram, so such paths lost every order.
+#[test]
+fn an_order_relays_in_one_unfragmented_datagram() {
+    const LEGACY_ORDER: &str = "f9010b0784773594008307a12094000000000000000000000000000000000000010080b8a44c570d7300000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000006400000000000000000000000000000000000000000000000000000000000003e80000000000000000000000000000000000000000000000000000000000000000829be5a04ad840fe3ba5232a887d8bee655edf0a60abb78a8eba28c40d00074c77948972a034db1a60fa574982dd1594a456667dcf39e54100545f3e2a1e9f078dbff09966";
+    const EIP1559_ORDER: &str = "02f90112824de107843b9aca0084b2d05e008307a12094000000000000000000000000000000000000010080b8a44c570d7300000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000006400000000000000000000000000000000000000000000000000000000000003e80000000000000000000000000000000000000000000000000000000000000000c001a0ee8533415f84b7e94beee9378063927dbb0770890484597fbfa2e5a244c93cb7a007d7ceb74790f73c1517bcd75afdb59db7128d6e100192038ca5032c9d33acab";
+    mersennet_network::net_transport::set_compact_wire(true);
+    for (what, raw_hex) in [("legacy", LEGACY_ORDER), ("EIP-1559", EIP1559_ORDER)] {
+        let raw = hex::decode(raw_hex).unwrap();
+        let signed = mersennet::crypto::decode_raw_signed_tx(&raw).unwrap();
+        let wire = mersennet_network::p2p::tx_to_relay_wire(&signed.tx, Some(&raw));
+        let packet = mersennet_network::net_transport::GossipPacket {
+            topic: "tx".to_string(),
+            data: serde_json::to_vec(&wire).unwrap(),
+            id: "f".repeat(16),
+            ttl: 3,
+        };
+        let datagram = serde_json::to_vec(&packet).unwrap();
+        assert!(
+            datagram.len() <= mersennet_network::p2p::NetworkNode::SAFE_DATAGRAM_BYTES,
+            "{what} order: {} bytes in one datagram",
+            datagram.len()
+        );
+        let back: mersennet_network::net_transport::GossipPacket =
+            serde_json::from_slice(&datagram).unwrap();
+        let back: WireTx = serde_json::from_slice(&back.data).unwrap();
+        let rebuilt =
+            mersennet::crypto::decode_raw_signed_tx(&hex::decode(back.raw.unwrap()).unwrap())
+                .unwrap();
+        assert_eq!(
+            rebuilt.tx.canonical_hash(),
+            signed.tx.canonical_hash(),
+            "{what}"
+        );
+        assert_eq!(rebuilt.tx.from, signed.tx.from, "{what}");
+        assert_eq!(rebuilt.tx.data, signed.tx.data, "{what}");
+    }
+}
