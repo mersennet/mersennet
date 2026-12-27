@@ -3629,6 +3629,7 @@ impl Engine {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs()
+            .saturating_add(test_clock_skew_secs())
             .max(self.chain.last().map_or(0, |b| b.timestamp));
 
         // Canonical, content-committing block hash: binds the parent
@@ -4038,6 +4039,7 @@ impl Engine {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs()
+            .saturating_add(test_clock_skew_secs())
             .max(self.chain.last().map_or(0, |b| b.timestamp));
 
         let parent_hash = self.chain.last().map(|b| b.hash).unwrap_or(B256::ZERO);
@@ -6482,6 +6484,29 @@ mod tests {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// Tests only: seconds added to the clock when a block is stamped. The
+    /// reorg tests set it per side of a split, so two engines that build
+    /// competing branches within the same wall-clock second still produce
+    /// different blocks, as the sides of a real split do. Without it those tests
+    /// failed often, and on slower machines always (identical blocks: no fork).
+    pub(crate) static TEST_CLOCK_SKEW_SECS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// 0 outside tests: production stamps blocks with the wall clock only.
+#[inline]
+fn test_clock_skew_secs() -> u64 {
+    #[cfg(test)]
+    {
+        TEST_CLOCK_SKEW_SECS.with(|c| c.get())
+    }
+    #[cfg(not(test))]
+    {
+        0
+    }
+}
+
+#[cfg(test)]
 mod reorg_tests {
     use super::*;
     use revm::primitives::{Address, U256};
@@ -7402,7 +7427,21 @@ mod reorg_tests {
                     .is_some_and(|l| side.contains(&l))
             })
             .expect("a leader on this side");
-        produce_as_leader(e, round)
+        // Each side stamps its blocks 100 s apart from the others (see
+        // TEST_CLOCK_SKEW_SECS): a block's time is never below its parent's, so
+        // only a whole-side offset keeps two branches built in the same second
+        // from collapsing into identical blocks, however fast the machine is.
+        let vals = validators();
+        let skew = side
+            .iter()
+            .filter_map(|s| vals.iter().position(|v| v == s))
+            .min()
+            .unwrap_or(0) as u64
+            * 100;
+        super::TEST_CLOCK_SKEW_SECS.with(|c| c.set(skew));
+        let b = produce_as_leader(e, round);
+        super::TEST_CLOCK_SKEW_SECS.with(|c| c.set(0));
+        b
     }
 
     /// A network split heals by itself when nothing finalized either side:
@@ -8387,6 +8426,14 @@ mod open_validator_set_tests {
         e
     }
 
+    /// Run `f` with this thread's block clock shifted by `secs` (tests only).
+    fn skewed<T>(secs: u64, f: impl FnOnce() -> T) -> T {
+        super::TEST_CLOCK_SKEW_SECS.with(|c| c.set(secs));
+        let out = f();
+        super::TEST_CLOCK_SKEW_SECS.with(|c| c.set(0));
+        out
+    }
+
     /// Produce the next block signed by the leader at `round` (the set for
     /// that height is fixed by the epoch transition first, as in production).
     fn produce(e: &mut Engine, round: u64, skip: &[Address]) -> Block {
@@ -8444,7 +8491,12 @@ mod open_validator_set_tests {
         assert_eq!(a.latest_height(), b.latest_height());
         let fork_height = a.block_number;
         let mut a_branch: Vec<Block> = (0..30).map(|_| produce(&mut a, 0, &side_b)).collect();
-        let mut b_branch: Vec<Block> = (0..30).map(|_| produce(&mut b, 0, &side_a)).collect();
+        // The other side stamps its blocks 100 s apart (TEST_CLOCK_SKEW_SECS):
+        // two branches built within one second could otherwise be identical
+        // at first and part later than `fork_height`.
+        let mut b_branch: Vec<Block> = skewed(100, || {
+            (0..30).map(|_| produce(&mut b, 0, &side_a)).collect()
+        });
         let benched_a = a.benched_validators(a.block_number);
         let benched_b = b.benched_validators(b.block_number);
         assert!(
@@ -8460,7 +8512,11 @@ mod open_validator_set_tests {
         if a_longer {
             a_branch.extend((0..30).map(|_| produce(&mut a, 0, &side_b)));
         } else {
-            b_branch.extend((0..30).map(|_| produce(&mut b, 0, &side_a)));
+            b_branch.extend(skewed(100, || {
+                (0..30)
+                    .map(|_| produce(&mut b, 0, &side_a))
+                    .collect::<Vec<_>>()
+            }));
         }
         let (long, short, long_branch, short_branch) = if a_longer {
             (&mut a, &mut b, &a_branch, &b_branch)
