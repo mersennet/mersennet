@@ -5995,7 +5995,6 @@ impl Engine {
         Ok(execution)
     }
 
-    #[allow(clippy::too_many_arguments)]
     /// Build the canonical block-header witness. `derive_block_hash`
     /// over this witness is the block hash; the same witness is fed to
     /// the SP1 proof so the proof binds to exactly that hash.
