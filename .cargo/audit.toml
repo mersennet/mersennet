@@ -1,0 +1,22 @@
+# cargo-audit settings (read by `cargo audit` and by the CI audit job).
+#
+# Every advisory listed here has no fixed release in the version line our
+# dependencies can use. Each entry says why it is accepted for now. Remove an
+# entry as soon as the dependency that pulls the crate in can move to a fixed
+# release.
+
+[advisories]
+ignore = [
+    # crypto-bigint 0.5.5: timing differences in operations meant to be
+    # constant-time. It comes in only through k256 0.13 (elliptic-curve 0.13).
+    # The fix exists only in crypto-bigint 0.7, which needs the next major
+    # line of the k256 signing library: a separate upgrade.
+    "RUSTSEC-2026-0387",
+
+    # curve25519-dalek 4.1.3: wrong results in the AVX-512 backend. In 4.x that
+    # backend is only selected when the crate is built with a nightly compiler;
+    # our builds use stable Rust (serial or AVX2 backend, not affected). The
+    # fix exists only in 5.1. It comes in through snow and x25519-dalek, used
+    # only by the network crate's noise module, which only its tests call.
+    "RUSTSEC-2026-0620",
+]
